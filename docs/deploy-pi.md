@@ -4,7 +4,8 @@ uckprint replaces the `ender5` and `a350` OctoPrint containers in the Pi's compo
 rprox serves it at `/print`; uckslice (enzarb, `slice.ruck.io`) reaches it at `http://192.168.23.78/print/api/v1`
 through the one egress hole it already has (TCP 80 to the Pi).
 
-Nothing here has been applied to the Pi yet.
+Deployed 2026-12-22 (image 55b20a3, both printers released to OctoPrint). Backup of the previous compose file:
+`~/compose.yaml.bak-pre-uckprint-2026-12-22`. The switch script is installed as `~/printer-switch.sh`.
 
 ## Image
 
@@ -174,6 +175,9 @@ because OctoPrint streams the G-code line by line from the container):
 Keep the `ender5`/`a350` OctoPrint services and their rprox routes for as long as switching back should stay possible.
 
 ## Data
+
+The volume is `ruckc_uckprint` (compose project prefix). `ender5-cam` needs `docker compose up -d --build ender5-cam`
+the first time (and to pick up a newer ustreamer); uckprint itself is pulled.
 
 `/data` holds `uckprint.db` (SQLite: jobs, readiness, tokens), `files/` (G-code, content-addressed by SHA-256) and
 `previews/`. Back up the volume like the other Pi volumes.
