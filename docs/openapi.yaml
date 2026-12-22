@@ -1,0 +1,696 @@
+openapi: 3.1.0
+info:
+  title: uckprint API
+  version: 1.0.0-draft.1
+  description: |
+    Printer host for the owner's 3D printers (OctoPrint replacement). uckslice submits jobs,
+    monitors printers and proxies cameras through this API. See docs/api.md for the model.
+servers:
+  - url: http://192.168.23.78/print/api/v1
+    description: Pi, through rprox
+security:
+  - bearer: []
+
+tags:
+  - name: server
+  - name: printers
+  - name: jobs
+  - name: cameras
+  - name: events
+
+paths:
+  /health:
+    get:
+      tags: [server]
+      security: []
+      summary: Liveness
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: {type: string, enum: [ok]}
+
+  /info:
+    get:
+      tags: [server]
+      summary: Server and API version, enabled features
+      x-scope: printers:read
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Info"}
+
+  /printers:
+    get:
+      tags: [printers]
+      summary: List printers with live status
+      x-scope: printers:read
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  printers:
+                    type: array
+                    items: {$ref: "#/components/schemas/Printer"}
+
+  /printers/{printer_id}:
+    parameters: [{$ref: "#/components/parameters/PrinterId"}]
+    get:
+      tags: [printers]
+      summary: One printer with live status, current job and queue summary
+      x-scope: printers:read
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Printer"}
+        "404": {$ref: "#/components/responses/Problem"}
+
+  /printers/{printer_id}/readiness:
+    parameters: [{$ref: "#/components/parameters/PrinterId"}]
+    get:
+      tags: [printers]
+      summary: Human-declared readiness
+      x-scope: printers:read
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Readiness"}
+    put:
+      tags: [printers]
+      summary: Declare the bed clear and what is loaded (or mark needs_reset)
+      description: |
+        `state=ready` requires `filament` and `nozzle`. Setting ready may immediately start the next
+        matching queued job on this printer.
+      x-scope: printers:operate
+      parameters: [{$ref: "#/components/parameters/Actor"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ReadinessUpdate"}
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Readiness"}
+        "409": {$ref: "#/components/responses/Problem"}
+        "422": {$ref: "#/components/responses/Problem"}
+
+  /printers/{printer_id}/queue/pause:
+    parameters: [{$ref: "#/components/parameters/PrinterId"}]
+    post:
+      tags: [printers]
+      summary: Stop auto-starting jobs on this printer (the running job is unaffected)
+      x-scope: printers:operate
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Printer"}
+
+  /printers/{printer_id}/queue/resume:
+    parameters: [{$ref: "#/components/parameters/PrinterId"}]
+    post:
+      tags: [printers]
+      summary: Allow auto-start again
+      x-scope: printers:operate
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Printer"}
+
+  /printers/{printer_id}/actions:
+    parameters: [{$ref: "#/components/parameters/PrinterId"}]
+    post:
+      tags: [printers]
+      summary: Machine control
+      x-scope: printers:control
+      parameters: [{$ref: "#/components/parameters/Actor"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PrinterAction"}
+      responses:
+        "202": {description: Accepted}
+        "409": {$ref: "#/components/responses/Problem"}
+        "422": {$ref: "#/components/responses/Problem"}
+
+  /printers/{printer_id}/gcode:
+    parameters: [{$ref: "#/components/parameters/PrinterId"}]
+    post:
+      tags: [printers]
+      summary: Send raw G-code lines (refused while printing unless `while_printing=true`)
+      x-scope: printers:gcode
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lines]
+              properties:
+                lines: {type: array, items: {type: string}, maxItems: 100}
+                while_printing: {type: boolean, default: false}
+      responses:
+        "202": {description: Queued to the printer}
+        "409": {$ref: "#/components/responses/Problem"}
+
+  /printers/{printer_id}/temperatures:
+    parameters: [{$ref: "#/components/parameters/PrinterId"}]
+    get:
+      tags: [printers]
+      summary: Temperature history (1 sample per 2 s, last 30 min)
+      x-scope: printers:read
+      parameters:
+        - name: since
+          in: query
+          schema: {type: string, format: date-time}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  samples:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        at: {type: string, format: date-time}
+                        heaters:
+                          type: object
+                          additionalProperties: {$ref: "#/components/schemas/Heater"}
+
+  /jobs:
+    get:
+      tags: [jobs]
+      summary: List jobs
+      x-scope: printers:read
+      parameters:
+        - {name: printer, in: query, schema: {type: string}}
+        - name: state
+          in: query
+          description: Comma-separated states, or `active` (held,queued,starting,printing,pausing,paused,cancelling)
+          schema: {type: string}
+        - {name: source_ref, in: query, description: "e.g. `uckslice:412`", schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, default: 50, maximum: 200}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  jobs: {type: array, items: {$ref: "#/components/schemas/Job"}}
+                  next_cursor: {type: [string, "null"]}
+    post:
+      tags: [jobs]
+      summary: Submit a G-code job to a printer's queue
+      x-scope: jobs:write
+      parameters:
+        - {$ref: "#/components/parameters/Actor"}
+        - name: Idempotency-Key
+          in: header
+          description: Repeating a key returns the job created by the first request (200) instead of a new one.
+          schema: {type: string, maxLength: 200}
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, job]
+              properties:
+                job:
+                  description: JSON document (send as a part with Content-Type application/json)
+                  $ref: "#/components/schemas/JobSubmit"
+                file:
+                  type: string
+                  contentMediaType: application/octet-stream
+                  description: Plain-text .gcode (gzip accepted with `Content-Encoding: gzip` on the part)
+            encoding:
+              job: {contentType: application/json}
+      responses:
+        "201":
+          description: Created
+          headers:
+            Location: {schema: {type: string}}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Job"}
+        "200":
+          description: Existing job for this Idempotency-Key
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Job"}
+        "404": {$ref: "#/components/responses/Problem"}
+        "413": {$ref: "#/components/responses/Problem"}
+        "422": {$ref: "#/components/responses/Problem"}
+
+  /jobs/{job_id}:
+    parameters: [{$ref: "#/components/parameters/JobId"}]
+    get:
+      tags: [jobs]
+      summary: Job detail with progress and history
+      x-scope: printers:read
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Job"}
+        "404": {$ref: "#/components/responses/Problem"}
+    patch:
+      tags: [jobs]
+      summary: Reorder, hold/release or rename a job that has not started
+      x-scope: jobs:write
+      parameters: [{$ref: "#/components/parameters/Actor"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                position: {type: integer, minimum: 0, description: 0 = front of the printer's queue}
+                hold: {type: boolean}
+                name: {type: string}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Job"}
+        "409": {$ref: "#/components/responses/Problem"}
+    delete:
+      tags: [jobs]
+      summary: Delete a held, queued or terminal job and its file
+      x-scope: jobs:write
+      responses:
+        "204": {description: Deleted}
+        "409": {$ref: "#/components/responses/Problem"}
+
+  /jobs/{job_id}/actions:
+    parameters: [{$ref: "#/components/parameters/JobId"}]
+    post:
+      tags: [jobs]
+      summary: Cancel, pause or resume
+      description: |
+        `cancel` on a held/queued job needs `jobs:write`; `cancel`, `pause`, `resume` on a running job
+        need `printers:operate`. Cancelling or finishing a running job sets the printer to `needs_reset`.
+      parameters: [{$ref: "#/components/parameters/Actor"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: {type: string, enum: [cancel, pause, resume]}
+                reason: {type: string}
+      responses:
+        "202":
+          description: Accepted
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Job"}
+        "409": {$ref: "#/components/responses/Problem"}
+
+  /jobs/{job_id}/gcode:
+    parameters: [{$ref: "#/components/parameters/JobId"}]
+    get:
+      tags: [jobs]
+      summary: Download the stored G-code
+      x-scope: printers:read
+      responses:
+        "200":
+          description: OK
+          content:
+            text/x-gcode: {}
+
+  /jobs/{job_id}/thumbnail:
+    parameters: [{$ref: "#/components/parameters/JobId"}]
+    get:
+      tags: [jobs]
+      summary: Largest thumbnail embedded in the G-code
+      x-scope: printers:read
+      responses:
+        "200":
+          description: OK
+          content:
+            image/png: {}
+        "404": {$ref: "#/components/responses/Problem"}
+
+  /cameras:
+    get:
+      tags: [cameras]
+      summary: List cameras
+      x-scope: camera:read
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  cameras: {type: array, items: {$ref: "#/components/schemas/Camera"}}
+
+  /cameras/{camera_id}/snapshot:
+    parameters: [{$ref: "#/components/parameters/CameraId"}]
+    get:
+      tags: [cameras]
+      summary: Latest frame
+      x-scope: camera:read
+      responses:
+        "200":
+          description: JPEG
+          headers:
+            X-Frame-Time: {schema: {type: string, format: date-time}}
+          content:
+            image/jpeg: {}
+        "503": {$ref: "#/components/responses/Problem"}
+
+  /cameras/{camera_id}/stream:
+    parameters: [{$ref: "#/components/parameters/CameraId"}]
+    get:
+      tags: [cameras]
+      summary: MJPEG stream
+      x-scope: camera:read
+      parameters:
+        - {name: fps, in: query, schema: {type: number, default: 5, minimum: 0.2}}
+      responses:
+        "200":
+          description: Stream
+          content:
+            multipart/x-mixed-replace; boundary=frame: {}
+        "503": {$ref: "#/components/responses/Problem"}
+
+  /events:
+    get:
+      tags: [events]
+      summary: Server-Sent Events
+      x-scope: printers:read
+      parameters:
+        - {name: printer, in: query, description: Comma-separated printer ids, schema: {type: string}}
+        - {name: types, in: query, description: "Comma-separated event types; `job.*` wildcards allowed", schema: {type: string}}
+        - {name: Last-Event-ID, in: header, schema: {type: string}}
+      responses:
+        "200":
+          description: |
+            `text/event-stream`. Each message has `id`, `event` (an EventType) and `data` (the matching
+            Event payload). `heartbeat` every 15 s. `resync` if Last-Event-ID is no longer buffered.
+          content:
+            text/event-stream:
+              schema: {$ref: "#/components/schemas/Event"}
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: "`upk_` tokens from `uckprint token create`; scopes listed per operation in `x-scope`."
+
+  parameters:
+    PrinterId:
+      {name: printer_id, in: path, required: true, schema: {type: string, pattern: "^[a-z0-9][a-z0-9-]{0,31}$"}}
+    JobId:
+      {name: job_id, in: path, required: true, schema: {type: string, description: "ULID prefixed j_"}}
+    CameraId:
+      {name: camera_id, in: path, required: true, schema: {type: string}}
+    Actor:
+      name: X-Uckprint-Actor
+      in: header
+      description: Human or agent on whose behalf the caller acts (audit only).
+      schema: {type: string, maxLength: 200}
+
+  responses:
+    Problem:
+      description: RFC 9457 problem
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, code]
+      properties:
+        type: {type: string}
+        title: {type: string}
+        status: {type: integer}
+        detail: {type: string}
+        code:
+          type: string
+          enum: [unauthorized, forbidden, not_found, invalid_request, invalid_gcode, requirements_mismatch,
+                 out_of_bounds, printer_not_ready, printer_busy, printer_offline, conflict, too_large,
+                 camera_unavailable, internal]
+
+    Info:
+      type: object
+      properties:
+        version: {type: string}
+        api_version: {type: string, examples: ["1"]}
+        features:
+          type: array
+          items: {type: string, examples: [cameras, readiness, idempotency, thumbnails]}
+
+    Heater:
+      type: object
+      properties:
+        actual: {type: number}
+        target: {type: number}
+
+    Readiness:
+      type: object
+      required: [state]
+      properties:
+        state: {type: string, enum: [ready, needs_reset]}
+        filament: {type: [string, "null"], description: "Filament profile id, same vocabulary as uckslice (e.g. pla-generic)"}
+        nozzle: {type: [string, "null"], examples: ["0.4"]}
+        reason: {type: [string, "null"], examples: ["job j_01JF... completed"]}
+        confirmed_by: {type: [string, "null"]}
+        confirmed_at: {type: [string, "null"], format: date-time}
+        updated_at: {type: string, format: date-time}
+
+    ReadinessUpdate:
+      type: object
+      required: [state]
+      properties:
+        state: {type: string, enum: [ready, needs_reset]}
+        filament: {type: string}
+        nozzle: {type: string}
+        reason: {type: string}
+
+    Printer:
+      type: object
+      required: [id, name, connection, state, readiness]
+      properties:
+        id: {type: string, examples: [ender5]}
+        name: {type: string, examples: [Creality Ender 5]}
+        model: {type: string}
+        firmware:
+          type: object
+          properties:
+            name: {type: string, examples: ["Marlin bugfix-2.1.x"]}
+            capabilities: {type: object, additionalProperties: {type: boolean}, description: "From M115 Cap: lines"}
+        build_volume:
+          type: object
+          properties:
+            x: {type: number}
+            y: {type: number}
+            z: {type: number}
+        nozzles: {type: array, items: {type: string}, description: Nozzle sizes this printer accepts}
+        connection: {type: string, enum: [disconnected, connecting, connected, error]}
+        state: {type: string, enum: [offline, idle, starting, printing, pausing, paused, cancelling, error]}
+        error: {type: [string, "null"]}
+        heaters:
+          type: object
+          additionalProperties: {$ref: "#/components/schemas/Heater"}
+          description: "Keys: tool0, bed, chamber"
+        position: {type: object, properties: {x: {type: number}, y: {type: number}, z: {type: number}}}
+        readiness: {$ref: "#/components/schemas/Readiness"}
+        queue:
+          type: object
+          properties:
+            paused: {type: boolean}
+            length: {type: integer}
+            next_job_id: {type: [string, "null"]}
+            blocked_reason: {$ref: "#/components/schemas/BlockedReason"}
+        current_job: {oneOf: [{$ref: "#/components/schemas/Job"}, {type: "null"}]}
+        camera_ids: {type: array, items: {type: string}}
+
+    BlockedReason:
+      type: [string, "null"]
+      enum: [null, printer_busy, needs_reset, filament_mismatch, nozzle_mismatch, printer_offline,
+             queue_paused, held, waiting_turn]
+
+    Requirements:
+      type: object
+      required: [nozzle, filament]
+      properties:
+        nozzle: {type: string, examples: ["0.4"]}
+        filament: {type: string, examples: [pla-generic]}
+        bed_temp_c: {type: number}
+        nozzle_temp_c: {type: number}
+
+    JobSubmit:
+      type: object
+      required: [printer, requirements]
+      properties:
+        printer: {type: string, examples: [ender5]}
+        name: {type: string, description: Display name; defaults to the uploaded filename}
+        hold: {type: boolean, default: false, description: Queue but never auto-start until released}
+        position: {type: integer, description: Insert position; default end of queue}
+        requirements: {$ref: "#/components/schemas/Requirements"}
+        source:
+          type: object
+          properties:
+            system: {type: string, examples: [uckslice]}
+            ref: {type: string, examples: ["412"]}
+            url: {type: string, format: uri}
+        metadata:
+          $ref: "#/components/schemas/GcodeMetadata"
+        sha256: {type: string, description: Optional; upload is rejected if the stored file does not match}
+
+    GcodeMetadata:
+      type: object
+      properties:
+        estimated_time_s: {type: integer}
+        filament_used_mm: {type: number}
+        filament_used_g: {type: number}
+        layer_count: {type: integer}
+        max_z_mm: {type: number}
+        slicer: {type: string, examples: ["OrcaSlicer 2.5.4 (uckslice)"]}
+        sliced_for: {type: string, description: Printer id/profile parsed from the header}
+
+    Job:
+      type: object
+      required: [id, printer, name, state, created_at]
+      properties:
+        id: {type: string, examples: [j_01JFQ3Z6X8K2M5T7V9W1Y3A5C7]}
+        printer: {type: string}
+        name: {type: string}
+        state:
+          type: string
+          enum: [held, queued, starting, printing, pausing, paused, cancelling, completed, failed, cancelled]
+        position: {type: [integer, "null"], description: Index in the printer queue while held/queued}
+        blocked_reason: {$ref: "#/components/schemas/BlockedReason"}
+        requirements: {$ref: "#/components/schemas/Requirements"}
+        source: {type: object, properties: {system: {type: string}, ref: {type: string}, url: {type: string}}}
+        metadata: {$ref: "#/components/schemas/GcodeMetadata"}
+        file:
+          type: object
+          properties:
+            name: {type: string}
+            size_bytes: {type: integer}
+            sha256: {type: string}
+            has_thumbnail: {type: boolean}
+        progress:
+          type: object
+          properties:
+            percent: {type: number, description: By bytes sent, 0-100}
+            bytes_sent: {type: integer}
+            elapsed_s: {type: integer}
+            remaining_s: {type: [integer, "null"], description: Blends slicer estimate with observed rate}
+            layer: {type: [integer, "null"]}
+            z_mm: {type: [number, "null"]}
+        error: {type: [string, "null"]}
+        created_by: {type: string, description: Token name, plus actor if given}
+        created_at: {type: string, format: date-time}
+        started_at: {type: [string, "null"], format: date-time}
+        ended_at: {type: [string, "null"], format: date-time}
+        history:
+          type: array
+          items:
+            type: object
+            properties:
+              at: {type: string, format: date-time}
+              from: {type: string}
+              to: {type: string}
+              actor: {type: string}
+              reason: {type: string}
+
+    PrinterAction:
+      oneOf:
+        - type: object
+          required: [action]
+          properties: {action: {const: connect}}
+        - type: object
+          required: [action]
+          properties: {action: {const: disconnect}}
+        - type: object
+          required: [action]
+          properties:
+            action: {const: home}
+            axes: {type: array, items: {enum: [x, y, z]}}
+        - type: object
+          required: [action, heater, target]
+          properties:
+            action: {const: set_temperature}
+            heater: {enum: [tool0, bed]}
+            target: {type: number, minimum: 0}
+        - type: object
+          required: [action]
+          properties: {action: {const: cooldown}}
+        - type: object
+          required: [action]
+          properties: {action: {const: emergency_stop}}
+      discriminator: {propertyName: action}
+
+    Camera:
+      type: object
+      properties:
+        id: {type: string, examples: [ender5-cam]}
+        name: {type: string}
+        printer: {type: [string, "null"]}
+        available: {type: boolean}
+        width: {type: integer}
+        height: {type: integer}
+        max_fps: {type: number}
+        rotation: {type: integer, enum: [0, 90, 180, 270]}
+        flip_h: {type: boolean}
+        flip_v: {type: boolean}
+
+    EventType:
+      type: string
+      enum: [printer.state, printer.status, printer.readiness, job.created, job.state, job.progress,
+             queue.changed, heartbeat, resync]
+
+    Event:
+      type: object
+      description: The `data` of an SSE message.
+      properties:
+        printer: {type: string}
+        job_id: {type: string}
+        at: {type: string, format: date-time}
+        from: {type: string, description: "job.state / printer.state: previous state"}
+        to: {type: string}
+        source_ref: {type: string, description: "job events: source.system:source.ref, e.g. uckslice:412"}
+        printer_status: {$ref: "#/components/schemas/Printer"}
+        readiness: {$ref: "#/components/schemas/Readiness"}
+        progress: {type: object}
