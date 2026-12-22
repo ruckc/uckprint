@@ -1,0 +1,37 @@
+# uckprint configuration. Runtime state (jobs, readiness, tokens) is kept in SQLite under data_dir.
+listen = "0.0.0.0:8080"
+data_dir = "/data"
+max_upload_mb = 512
+
+[[printers]]
+id = "ender5"
+name = "Creality Ender 5"
+model = "Creality Ender 5, Microswiss NG direct drive, SKR Mini E3 v3 + CR Touch (Marlin 2)"
+# Prefer the stable /dev/serial/by-id/... path once known.
+port = "/dev/ttyACM0"
+baud = 115200
+build_volume = { x = 230, y = 225, z = 300 }
+nozzles = ["0.2", "0.4", "0.6", "0.8"]
+# OrcaSlicer `; printer_model = ...` header values accepted for this printer.
+sliced_for = ["uckslice Ender 5 (Microswiss NG DD)"]
+cancel_gcode = ["M104 S0", "M140 S0", "M107", "G91", "G1 Z10 F600", "G90", "G1 X0 Y220 F3000", "M84"]
+
+[[printers]]
+id = "a350"
+name = "Snapmaker 2.0 A350"
+model = "Snapmaker 2.0 A350 (3D printing module)"
+port = "/dev/ttyUSB0"
+baud = 115200
+build_volume = { x = 320, y = 350, z = 325 }
+nozzles = ["0.4"]
+sliced_for = ["uckslice Snapmaker 2.0 A350"]
+
+[[cameras]]
+id = "ender5-cam"
+name = "Ender 5"
+printer = "ender5"
+# ustreamer sidecar reading /dev/video0 (see deploy/pi/compose.yaml)
+source = { type = "mjpeg_url", url = "http://ender5-cam:8080/stream" }
+width = 1280
+height = 720
+max_fps = 15

@@ -1,6 +1,6 @@
 # uckprint API v1 (proposal)
 
-Status: **draft for review by uckslice**. The machine-readable spec is [`openapi.yaml`](openapi.yaml);
+Status: **draft 2**, revised after uckslice's review on 2026-12-22. The machine-readable spec is [`openapi.yaml`](openapi.yaml);
 this page explains the model and the decisions behind it.
 
 ## Decisions (owner, 2026-12-22)
@@ -10,7 +10,7 @@ this page explains the model and the decisions behind it.
 | Where | One uckprint container on the Pi (192.168.23.78) owns both USB serial ports and the camera, replacing the `ender5` and `a350` OctoPrint containers. rprox serves it at `/print`. OctoPrint stays available as rollback during cutover. |
 | Stack | Rust: axum, tokio, tokio-serial. Single static arm64/amd64 binary. SQLite for jobs, readiness and tokens. |
 | Who starts prints | **uckprint owns the queue and readiness.** A queued job starts only when a human has confirmed the bed is clear and the declared filament and nozzle match the job. uckslice's readiness logic moves here. |
-| Remote access | uckprint stays LAN-only. uckslice (Google OIDC at slice.ruck.io) proxies status, events and camera to the browser. |
+| Remote access | uckprint stays LAN-only. uckslice (Google OIDC at slice.ruck.io, enzarb env-uckslice) proxies status, events and camera to the browser. Its api pod may reach only `192.168.23.78:80`, so uckprint must be served through rprox on port 80. |
 
 ## Printers known today (from uckslice)
 
@@ -19,7 +19,8 @@ this page explains the model and the decisions behind it.
 | `ender5` | Creality Ender 5, Microswiss NG direct drive, SKR Mini E3 v3 + CR Touch | Marlin 2 (bugfix-2.1.x) | `/dev/ttyACM0` | 230 x 225 x 300 | `/dev/video0`, MJPEG 1280x720 @ 15 fps |
 | `a350` | Snapmaker 2.0 A350 | Snapmaker (Marlin-based) | `/dev/ttyUSB0` | 320 x 350 x 325 | none |
 
-Printer ids are the same as uckslice's printer ids so that a job sliced for `ender5` targets `ender5`.
+Shared vocabulary with uckslice, used verbatim: printer ids `ender5`, `a350`; filament ids `pla`, `petg`, `abs`, `asa`;
+nozzles `"0.2"`, `"0.4"`, `"0.6"`, `"0.8"` (strings).
 
 ## Base URL and transport
 
@@ -47,7 +48,7 @@ Bearer tokens: `Authorization: Bearer upk_<random>`. Tokens are created on the P
 
 uckslice gets one token with `printers:read camera:read jobs:write printers:operate printers:control`.
 Because uckslice acts for signed-in humans, it sends `X-Uckprint-Actor: <email or MCP client name>` on writes;
-uckprint records it in the job and readiness history (audit only, not authorization).
+uckprint records it in the job and readiness history (audit only, not authorization) and keeps it out of logs.
 
 Writes that create things accept `Idempotency-Key` (uckslice sends `uckslice-job-<id>-<attempt>`), so a retried
 upload never queues the same print twice.
@@ -89,19 +90,27 @@ readiness:   ready | needs_reset         (+ declared filament, nozzle, confirmed
 uckslice sends what the G-code was sliced for:
 
 ```json
-{"printer": "ender5", "nozzle": "0.4", "filament": "pla-generic", "bed_temp_c": 60}
+{"printer": "ender5", "nozzle": "0.4", "filament": "pla", "bed_temp_c": 60}
 ```
 
 A job starts only when `printer.readiness.state == "ready"` and the declared `nozzle` and `filament` equal the job's.
-There is no override flag; a human changes readiness instead. On submit uckprint also rejects G-code whose header
-says it was sliced for another printer, and G-code whose moves exceed the printer's build volume
-(`422 requirements_mismatch`).
+There is no override flag; a human changes readiness instead. A job that cannot start yet is still queued, with
+`blocked_reason`. With `require_ready: true` (submit, PATCH release, reprint) the call instead fails with `409`
+and the problem body carries `code` and `blocked_reason`.
+
+The `requirements` in the job JSON are authoritative; the G-code header is a cross-check. On submit uckprint
+rejects (`422 requirements_mismatch`) G-code whose `; printer_model = ` is not in the printer's `sliced_for` list
+(`uckslice Ender 5 (Microswiss NG DD)`, `uckslice Snapmaker 2.0 A350`), whose `; nozzle_diameter` or
+`; filament_type` (case-insensitive) disagree with `requirements`, and (`422 out_of_bounds`) G-code whose extrusion
+moves leave the build volume.
 
 ### G-code metadata
 
-uckprint parses the OrcaSlicer header and footer (estimated time, filament used, layer count, max Z, thumbnails
-`; thumbnail begin WxH`), so uckslice needs to send only the file and requirements. Values uckslice sends in
-`metadata` win over parsed ones.
+uckprint parses the OrcaSlicer header and footer (`; estimated printing time (normal mode)`,
+`; total filament used [g]`, layer count, max Z, and `; thumbnail begin WxH` blocks if present), so uckslice
+needs to send only the file and requirements. Values uckslice sends in `metadata` win over parsed ones.
+Headless Orca emits no thumbnails, so a submit may carry an optional `preview` part (PNG/JPEG) served at
+`/jobs/{id}/thumbnail`.
 
 ## Endpoints (summary)
 
@@ -117,10 +126,11 @@ uckprint parses the OrcaSlicer header and footer (estimated time, filament used,
 | POST | `/printers/{id}/gcode` | `printers:gcode` | send raw lines |
 | GET | `/printers/{id}/temperatures` | `printers:read` | recent temperature history (for charts) |
 | POST | `/jobs` | `jobs:write` | submit G-code + requirements (multipart) |
-| GET | `/jobs` | `printers:read` | filter by `printer`, `state`, `source_ref`; paged |
+| GET | `/jobs` | `printers:read` | filter by `printer`, `state`, `source_system`, `source_ref`, `updated_since`; paged |
 | GET | `/jobs/{id}` | `printers:read` | detail, progress, history |
 | PATCH | `/jobs/{id}` | `jobs:write` | `position`, `hold`, `name` |
 | POST | `/jobs/{id}/actions` | `jobs:write` / `printers:operate` | `cancel` (queued: jobs:write; running: operate), `pause`, `resume` |
+| POST | `/jobs/{id}/reprint` | `jobs:write` | new job reusing the stored file (no re-upload) |
 | DELETE | `/jobs/{id}` | `jobs:write` | remove a terminal or queued job and its file |
 | GET | `/jobs/{id}/gcode` | `printers:read` | the stored file |
 | GET | `/jobs/{id}/thumbnail` | `printers:read` | largest embedded thumbnail (PNG) |
@@ -146,10 +156,15 @@ data: {"job_id":"j_01JF...","printer":"ender5","from":"queued","to":"printing","
 | `printer.readiness` | readiness change (who, filament, nozzle) |
 | `job.created`, `job.state`, `job.progress` | job lifecycle; progress at most every 5 s or 1 % |
 | `queue.changed` | reorder / hold / release / queue pause |
-| `heartbeat` | every 15 s (keeps proxies from closing the stream) |
+
+A `: ping` comment line is sent every 15 s so proxies keep the stream open.
 
 Events are kept in a ring buffer (default 10 000) so a reconnect with `Last-Event-ID` replays what was missed;
-if the id is too old the server sends `event: resync` and the client re-reads state with `GET`.
+if the id is too old the server sends `event: resync` and the client re-reads state with
+`GET /jobs?source_system=uckslice&updated_since=<last seen>` and `GET /printers`. uckslice's api is a single
+replica with strategy Recreate, so it reconnects on every deploy.
+
+Cancelled jobs carry `ended_by` (token name and actor) and `end_reason` (the reason given with the cancel action).
 
 This replaces uckslice's OctoPrint poller: one long-lived SSE connection from uckslice's api drives its push
 notifications (`print_started`, `print_finished`, `needs_reset`, ...) and can be fanned out to browsers.
@@ -158,13 +173,14 @@ notifications (`print_started`, `print_finished`, `needs_reset`, ...) and can be
 
 1. **Send job** (replaces `POST /api/files/local` with `select=true, print=false`):
    `POST /jobs` with `file`, `printer`, `requirements`, `source={"system":"uckslice","ref":"412","url":"https://slice.ruck.io/jobs/412"}`,
-   `hold` per user choice, header `Idempotency-Key`. Response `201` with the job (or `200` with the existing job on a
+   `hold` per user choice, optional `preview`, header `Idempotency-Key`. Response `201` with the job (or `200` with the existing job on a
    repeated key).
 2. **Status card**: `GET /printers/{id}`; live updates from `/events`.
 3. **Operator**: "bed is clear, PLA 0.4 loaded" → `PUT /printers/{id}/readiness`. The next matching queued job starts.
 4. **MCP `start_print`** becomes "release this held job" (`PATCH /jobs/{id} {"hold": false}`): the readiness gate still
    applies, now enforced by uckprint.
-5. **Camera**: uckslice proxies `GET /cameras/{id}/snapshot` and `/stream?fps=2` behind its own login.
+5. **Reprint**: `POST /jobs/{id}/reprint` instead of uploading the same G-code again.
+6. **Camera**: uckslice proxies `GET /cameras/{id}/snapshot` and `/stream?fps=2` behind its own login.
 
 ## Out of scope for v1
 

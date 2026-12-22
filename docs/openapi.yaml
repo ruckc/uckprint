@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: uckprint API
-  version: 1.0.0-draft.1
+  version: 1.0.0-draft.2
   description: |
     Printer host for the owner's 3D printers (OctoPrint replacement). uckslice submits jobs,
     monitors printers and proxies cameras through this API. See docs/api.md for the model.
@@ -214,6 +214,11 @@ paths:
           description: Comma-separated states, or `active` (held,queued,starting,printing,pausing,paused,cancelling)
           schema: {type: string}
         - {name: source_ref, in: query, description: "e.g. `uckslice:412`", schema: {type: string}}
+        - {name: source_system, in: query, description: "e.g. `uckslice`", schema: {type: string}}
+        - name: updated_since
+          in: query
+          description: Only jobs whose state or progress changed at or after this time (reconciliation after a missed stream)
+          schema: {type: string, format: date-time}
         - {name: limit, in: query, schema: {type: integer, default: 50, maximum: 200}}
         - {name: cursor, in: query, schema: {type: string}}
       responses:
@@ -251,8 +256,13 @@ paths:
                   type: string
                   contentMediaType: application/octet-stream
                   description: "Plain-text .gcode (gzip accepted with Content-Encoding gzip on the part)"
+                preview:
+                  type: string
+                  contentMediaType: image/png
+                  description: Optional preview image; used for /thumbnail when the G-code embeds none (headless Orca emits none)
             encoding:
               job: {contentType: application/json}
+              preview: {contentType: "image/png, image/jpeg"}
       responses:
         "201":
           description: Created
@@ -298,6 +308,7 @@ paths:
                 position: {type: integer, minimum: 0, description: 0 = front of the printer's queue}
                 hold: {type: boolean}
                 name: {type: string}
+                require_ready: {type: boolean, default: false, description: "With hold=false: 409 unless it can start now"}
       responses:
         "200":
           description: OK
@@ -340,6 +351,41 @@ paths:
               schema: {$ref: "#/components/schemas/Job"}
         "409": {$ref: "#/components/responses/Problem"}
 
+  /jobs/{job_id}/reprint:
+    parameters: [{$ref: "#/components/parameters/JobId"}]
+    post:
+      tags: [jobs]
+      summary: Queue a new job that reuses this job's stored file (no re-upload)
+      description: |
+        The source job may be in any state whose file is still stored. Body fields override the
+        source job's (requirements and source default to the original). The new job has `reprint_of`.
+      x-scope: jobs:write
+      parameters:
+        - {$ref: "#/components/parameters/Actor"}
+        - {name: Idempotency-Key, in: header, schema: {type: string, maxLength: 200}}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                hold: {type: boolean, default: false}
+                position: {type: integer}
+                name: {type: string}
+                requirements: {$ref: "#/components/schemas/Requirements"}
+                source: {$ref: "#/components/schemas/Source"}
+                require_ready: {type: boolean, default: false}
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Job"}
+        "404": {$ref: "#/components/responses/Problem"}
+        "409": {$ref: "#/components/responses/Problem"}
+        "410": {$ref: "#/components/responses/Problem"}
+
   /jobs/{job_id}/gcode:
     parameters: [{$ref: "#/components/parameters/JobId"}]
     get:
@@ -356,13 +402,14 @@ paths:
     parameters: [{$ref: "#/components/parameters/JobId"}]
     get:
       tags: [jobs]
-      summary: Largest thumbnail embedded in the G-code
+      summary: Preview image (uploaded preview part, else the largest thumbnail embedded in the G-code)
       x-scope: printers:read
       responses:
         "200":
           description: OK
           content:
             image/png: {}
+            image/jpeg: {}
         "404": {$ref: "#/components/responses/Problem"}
 
   /cameras:
@@ -423,7 +470,8 @@ paths:
         "200":
           description: |
             `text/event-stream`. Each message has `id`, `event` (an EventType) and `data` (the matching
-            Event payload). `heartbeat` every 15 s. `resync` if Last-Event-ID is no longer buffered.
+            Event payload). A comment line (`: ping`) every 15 s keeps proxies open. `resync` if Last-Event-ID
+            is no longer buffered (re-read state, e.g. `GET /jobs?updated_since=`).
           content:
             text/event-stream:
               schema: {$ref: "#/components/schemas/Event"}
@@ -468,7 +516,10 @@ components:
           type: string
           enum: [unauthorized, forbidden, not_found, invalid_request, invalid_gcode, requirements_mismatch,
                  out_of_bounds, printer_not_ready, printer_busy, printer_offline, conflict, too_large,
-                 camera_unavailable, internal]
+                 camera_unavailable, gone, internal]
+        blocked_reason:
+          $ref: "#/components/schemas/BlockedReason"
+          description: With code printer_not_ready / requirements_mismatch, why the job could not start now
 
     Info:
       type: object
@@ -490,7 +541,7 @@ components:
       required: [state]
       properties:
         state: {type: string, enum: [ready, needs_reset]}
-        filament: {type: [string, "null"], description: "Filament profile id, same vocabulary as uckslice (e.g. pla-generic)"}
+        filament: {type: [string, "null"], description: "Filament id, uckslice vocabulary: pla, petg, abs, asa"}
         nozzle: {type: [string, "null"], examples: ["0.4"]}
         reason: {type: [string, "null"], examples: ["job j_01JF... completed"]}
         confirmed_by: {type: [string, "null"]}
@@ -554,7 +605,7 @@ components:
       required: [nozzle, filament]
       properties:
         nozzle: {type: string, examples: ["0.4"]}
-        filament: {type: string, examples: [pla-generic]}
+        filament: {type: string, examples: [pla, petg, abs, asa], description: uckslice filament id (lowercase)}
         bed_temp_c: {type: number}
         nozzle_temp_c: {type: number}
 
@@ -565,17 +616,25 @@ components:
         printer: {type: string, examples: [ender5]}
         name: {type: string, description: Display name; defaults to the uploaded filename}
         hold: {type: boolean, default: false, description: Queue but never auto-start until released}
+        require_ready:
+          type: boolean
+          default: false
+          description: |
+            Fail with 409 (code printer_not_ready / requirements_mismatch, with blocked_reason) instead of
+            queueing when the printer could not start this job right now. Also accepted by PATCH and reprint.
         position: {type: integer, description: Insert position; default end of queue}
         requirements: {$ref: "#/components/schemas/Requirements"}
-        source:
-          type: object
-          properties:
-            system: {type: string, examples: [uckslice]}
-            ref: {type: string, examples: ["412"]}
-            url: {type: string, format: uri}
+        source: {$ref: "#/components/schemas/Source"}
         metadata:
           $ref: "#/components/schemas/GcodeMetadata"
-        sha256: {type: string, description: Optional; upload is rejected if the stored file does not match}
+        sha256: {type: string, description: "Optional; the upload is rejected if the stored file does not match"}
+
+    Source:
+      type: object
+      properties:
+        system: {type: string, examples: [uckslice]}
+        ref: {type: string, examples: ["412"]}
+        url: {type: string, format: uri}
 
     GcodeMetadata:
       type: object
@@ -601,7 +660,7 @@ components:
         position: {type: [integer, "null"], description: Index in the printer queue while held/queued}
         blocked_reason: {$ref: "#/components/schemas/BlockedReason"}
         requirements: {$ref: "#/components/schemas/Requirements"}
-        source: {type: object, properties: {system: {type: string}, ref: {type: string}, url: {type: string}}}
+        source: {$ref: "#/components/schemas/Source"}
         metadata: {$ref: "#/components/schemas/GcodeMetadata"}
         file:
           type: object
@@ -620,6 +679,11 @@ components:
             layer: {type: [integer, "null"]}
             z_mm: {type: [number, "null"]}
         error: {type: [string, "null"]}
+        ended_by: {type: [string, "null"], description: "Who cancelled (token name / actor), or null when the print ended by itself"}
+        end_reason: {type: [string, "null"], description: "Cancel reason given by the caller, or the failure cause"}
+        reprint_of: {type: [string, "null"], description: Source job id when created by /reprint}
+        has_preview: {type: boolean}
+        updated_at: {type: string, format: date-time}
         created_by: {type: string, description: "Token name, plus actor if given"}
         created_at: {type: string, format: date-time}
         started_at: {type: [string, "null"], format: date-time}
@@ -679,7 +743,7 @@ components:
     EventType:
       type: string
       enum: [printer.state, printer.status, printer.readiness, job.created, job.state, job.progress,
-             queue.changed, heartbeat, resync]
+             queue.changed, resync]
 
     Event:
       type: object
