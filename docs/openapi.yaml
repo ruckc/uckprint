@@ -250,7 +250,7 @@ paths:
                 file:
                   type: string
                   contentMediaType: application/octet-stream
-                  description: Plain-text .gcode (gzip accepted with `Content-Encoding: gzip` on the part)
+                  description: "Plain-text .gcode (gzip accepted with Content-Encoding gzip on the part)"
             encoding:
               job: {contentType: application/json}
       responses:
@@ -613,14 +613,14 @@ components:
         progress:
           type: object
           properties:
-            percent: {type: number, description: By bytes sent, 0-100}
+            percent: {type: number, description: "By bytes sent, 0-100"}
             bytes_sent: {type: integer}
             elapsed_s: {type: integer}
             remaining_s: {type: [integer, "null"], description: Blends slicer estimate with observed rate}
             layer: {type: [integer, "null"]}
             z_mm: {type: [number, "null"]}
         error: {type: [string, "null"]}
-        created_by: {type: string, description: Token name, plus actor if given}
+        created_by: {type: string, description: "Token name, plus actor if given"}
         created_at: {type: string, format: date-time}
         started_at: {type: [string, "null"], format: date-time}
         ended_at: {type: [string, "null"], format: date-time}
