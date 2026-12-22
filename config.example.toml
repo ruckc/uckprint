@@ -25,6 +25,15 @@ baud = 115200
 build_volume = { x = 320, y = 350, z = 325 }
 nozzles = ["0.4"]
 sliced_for = ["uckslice Snapmaker 2.0 A350"]
+# Ask the firmware which module is mounted (M1006: 3DP / LASER / 10W LASER / CNC).
+detect_toolhead = true
+# Set true if the Snapmaker enclosure is fitted (door polling, laser jobs refused while it is open).
+enclosure = false
+# Accept laser jobs. uckprint always sends M5 before pause/cancel G-code and after laser jobs.
+# work_area defaults to the build volume's X/Y.
+[printers.laser]
+pause_gcode = []
+cancel_gcode = []
 
 [[cameras]]
 id = "ender5-cam"

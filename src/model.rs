@@ -1,10 +1,61 @@
 //! API data types (match docs/openapi.yaml).
 use serde::{Deserialize, Serialize};
 
+/// What is mounted on the printer's carriage.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Tool {
+    /// 3D printing (filament extrusion).
+    #[default]
+    Fdm,
+    Laser,
+    Cnc,
+}
+
+impl Tool {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fdm => "fdm",
+            Self::Laser => "laser",
+            Self::Cnc => "cnc",
+        }
+    }
+    /// Laser and CNC heads are switched off with M5.
+    pub fn uses_spindle(self) -> bool {
+        self != Self::Fdm
+    }
+}
+
+/// The toolhead the firmware reports (Snapmaker `M1006`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Toolhead {
+    /// None when the firmware reports a head uckprint does not know.
+    pub tool: Option<Tool>,
+    /// The firmware's name for it, e.g. `10W LASER`.
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub laser_w: Option<f64>,
+    /// Laser/spindle output reported on (last query).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_on: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus_height_mm: Option<f64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Requirements {
+    #[serde(default)]
+    pub tool: Tool,
+    /// Required for `fdm`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub nozzle: String,
+    /// Required for `fdm`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub filament: String,
+    /// Laser only: the module power the G-code was generated for (e.g. 1.6, 10, 20, 40). Checked against the
+    /// detected toolhead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub laser_w: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bed_temp_c: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -51,6 +102,13 @@ pub struct GcodeMetadata {
     pub nozzle_diameter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filament_type: Option<String>,
+    /// `; tool: laser` (uckslice laser/CNC header).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// Laser/CNC: extent of moves made while the laser or spindle is on, `[x_min, y_min, x_max, y_max]` in the
+    /// job's own coordinates (relative to the work origin set on the machine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_bounds_mm: Option<[f64; 4]>,
 }
 
 impl GcodeMetadata {
@@ -68,7 +126,9 @@ impl GcodeMetadata {
             slicer,
             sliced_for,
             nozzle_diameter,
-            filament_type
+            filament_type,
+            tool,
+            work_bounds_mm
         );
         self
     }
@@ -186,6 +246,9 @@ pub struct Job {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Readiness {
     pub state: String,
+    /// Declared mounted tool; None means fdm (or not declared).
+    #[serde(default)]
+    pub tool: Option<Tool>,
     pub filament: Option<String>,
     pub nozzle: Option<String>,
     pub reason: Option<String>,
@@ -198,6 +261,7 @@ impl Readiness {
     pub fn unknown() -> Self {
         Readiness {
             state: "needs_reset".into(),
+            tool: None,
             filament: None,
             nozzle: None,
             reason: Some("never confirmed".into()),

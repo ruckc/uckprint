@@ -16,9 +16,22 @@ pub struct Analysis {
     pub extrude_max: [f64; 3],
     pub extrusion_moves: u64,
     pub command_lines: u64,
+    /// Moves made while the laser/spindle is on (M3/M4 until M5).
+    pub tool_on_moves: u64,
+    /// Spindle/laser commands (M3, M4) seen.
+    pub spindle_commands: u64,
 }
 
 impl Analysis {
+    /// Laser/CNC: first problem with the powered moves relative to the work area, if any. Coordinates are relative
+    /// to the work origin set on the machine, so only the size of the job is checked.
+    pub fn work_area_error(&self, x: f64, y: f64, tol: f64) -> Option<String> {
+        let [x0, y0, x1, y1] = self.metadata.work_bounds_mm?;
+        let (w, h) = (x1 - x0, y1 - y0);
+        (w > x + tol || h > y + tol)
+            .then(|| format!("the job is {w:.1} x {h:.1} mm, larger than the work area ({x:.0} x {y:.0} mm)"))
+    }
+
     /// First problem with the extrusion moves relative to the build volume, if any.
     pub fn bounds_error(&self, v: &Volume, tol: f64) -> Option<String> {
         if self.extrusion_moves == 0 {
@@ -90,7 +103,7 @@ pub fn word(cmd: &str, letter: char) -> Option<f64> {
     })
 }
 
-fn code_of(cmd: &str) -> String {
+pub fn code_of(cmd: &str) -> String {
     let first = cmd.split_whitespace().next().unwrap_or("");
     let first = first.to_ascii_uppercase();
     // normalise G01 -> G1
@@ -110,6 +123,8 @@ pub fn analyze(reader: impl BufRead) -> std::io::Result<Analysis> {
     let mut thumb: Option<(u64, &'static str, String)> = None;
     let mut first_line = true;
     let mut layer_changes = 0u32;
+    let mut tool_on = false;
+    let (mut wmin, mut wmax) = ([f64::MAX; 2], [f64::MIN; 2]);
 
     for line in reader.lines() {
         let line = line?;
@@ -174,6 +189,7 @@ pub fn analyze(reader: impl BufRead) -> std::io::Result<Analysis> {
                     "printer_model" => m.sliced_for = Some(v.trim_matches('"').to_string()),
                     "nozzle_diameter" => m.nozzle_diameter = Some(first_of_list(v)),
                     "filament_type" => m.filament_type = Some(first_of_list(v)),
+                    "tool" => m.tool = Some(v.trim().to_ascii_lowercase()),
                     _ => {}
                 }
             }
@@ -184,6 +200,12 @@ pub fn analyze(reader: impl BufRead) -> std::io::Result<Analysis> {
         match code_of(cmd).as_str() {
             "G90" => abs_xyz = true,
             "G91" => abs_xyz = false,
+            "M3" | "M4" => {
+                a.spindle_commands += 1;
+                // M3 S0 / P0 leaves the output off; no S/P means "on at the current power".
+                tool_on = !matches!(word(cmd, 'S').or(word(cmd, 'P')), Some(v) if v <= 0.0);
+            }
+            "M5" => tool_on = false,
             "M82" => abs_e = true,
             "M83" => abs_e = false,
             "G92" => {
@@ -222,6 +244,15 @@ pub fn analyze(reader: impl BufRead) -> std::io::Result<Analysis> {
                     None => false,
                 };
                 let moves_xy = start[0] != pos[0] || start[1] != pos[1] || c == "G2" || c == "G3";
+                if tool_on && moves_xy {
+                    a.tool_on_moves += 1;
+                    for p in [start, pos] {
+                        for i in 0..2 {
+                            wmin[i] = wmin[i].min(p[i]);
+                            wmax[i] = wmax[i].max(p[i]);
+                        }
+                    }
+                }
                 if extrudes && moves_xy {
                     a.extrusion_moves += 1;
                     for p in [start, pos] {
@@ -244,6 +275,10 @@ pub fn analyze(reader: impl BufRead) -> std::io::Result<Analysis> {
     if a.extrusion_moves == 0 {
         a.extrude_min = [0.0; 3];
         a.extrude_max = [0.0; 3];
+    }
+    if a.tool_on_moves > 0 {
+        let r = |v: f64| (v * 1000.0).round() / 1000.0;
+        m.work_bounds_mm = Some([r(wmin[0]), r(wmin[1]), r(wmax[0]), r(wmax[1])]);
     }
     a.metadata = m;
     Ok(a)
@@ -319,6 +354,20 @@ G90
         // travel outside the volume is fine
         let a = analyze("G1 X500 Y500\n".as_bytes()).unwrap();
         assert!(a.bounds_error(&v, 1.0).is_none());
+    }
+
+    #[test]
+    fn laser() {
+        let g = ";uckslice laser\n;tool: laser\n;mode: vector\n;bounds: 5,5,105,55\nG21\nG90\nM5\n\
+                 G0 X5 Y5\nM3 S128\nG1 X105 Y5 F1200\nG1 X105 Y55\nM5\nG0 X300 Y300\nM3 S0\nG1 X400 Y400\nM5\n";
+        let a = analyze(g.as_bytes()).unwrap();
+        assert_eq!(a.metadata.tool.as_deref(), Some("laser"));
+        assert_eq!(a.tool_on_moves, 2);
+        assert_eq!(a.spindle_commands, 2);
+        assert_eq!(a.extrusion_moves, 0);
+        assert_eq!(a.metadata.work_bounds_mm, Some([5.0, 5.0, 105.0, 55.0]));
+        assert!(a.work_area_error(320.0, 350.0, 1.0).is_none());
+        assert!(a.work_area_error(90.0, 350.0, 1.0).unwrap().contains("100.0 x 50.0"));
     }
 
     #[test]

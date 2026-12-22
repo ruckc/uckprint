@@ -87,7 +87,7 @@ impl ApiError {
         Self::new(422, "invalid_request", detail)
     }
     fn blocked(reason: &str) -> Self {
-        let code = if matches!(reason, "nozzle_mismatch" | "filament_mismatch") {
+        let code = if matches!(reason, "nozzle_mismatch" | "filament_mismatch" | "tool_mismatch") {
             "requirements_mismatch"
         } else {
             "printer_not_ready"
@@ -250,6 +250,7 @@ fn printer_json(st: &AppState, id: &str) -> R<Value> {
         }),
         None => None,
     };
+    let tools: Vec<Tool> = [Tool::Fdm, Tool::Laser, Tool::Cnc].into_iter().filter(|t| cfg.supports(*t)).collect();
     let cameras: Vec<&str> =
         st.core.cfg.cameras.iter().filter(|c| c.printer.as_deref() == Some(id)).map(|c| c.id.as_str()).collect();
     Ok(json!({
@@ -259,6 +260,9 @@ fn printer_json(st: &AppState, id: &str) -> R<Value> {
         "firmware": {"name": live.firmware_name, "capabilities": live.capabilities},
         "build_volume": cfg.build_volume,
         "nozzles": cfg.nozzles,
+        "tools": tools,
+        "toolhead": live.toolhead,
+        "enclosure": cfg.enclosure.then(|| json!({ "door_open": live.door_open })),
         "connection": live.connection,
         "state": live.state,
         "error": live.error,
@@ -282,7 +286,7 @@ async fn info(p: Principal) -> R<Json<Value>> {
     Ok(Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "api_version": "1",
-        "features": ["cameras", "readiness", "idempotency", "thumbnails", "reprint", "events"],
+        "features": ["cameras", "readiness", "idempotency", "thumbnails", "reprint", "events", "tools"],
     })))
 }
 
@@ -309,6 +313,8 @@ async fn get_readiness(State(st): State<AppState>, p: Principal, Path(id): Path<
 #[serde(deny_unknown_fields)]
 struct ReadinessUpdate {
     state: String,
+    #[serde(default)]
+    tool: Option<Tool>,
     filament: Option<String>,
     nozzle: Option<String>,
     reason: Option<String>,
@@ -327,21 +333,41 @@ async fn put_readiness(
     let now = crate::now();
     let r = match body.state.as_str() {
         "ready" => {
-            let (Some(f), Some(n)) =
-                (body.filament.filter(|s| !s.trim().is_empty()), body.nozzle.filter(|s| !s.trim().is_empty()))
-            else {
-                return Err(ApiError::invalid("state=ready requires filament and nozzle"));
-            };
-            if !cfg.nozzles.is_empty() && !cfg.nozzles.iter().any(|x| x == n.trim()) {
-                return Err(ApiError::invalid(format!("nozzle {n:?} is not one of {:?}", cfg.nozzles)));
+            let tool = body.tool.unwrap_or_default();
+            if !cfg.supports(tool) {
+                return Err(ApiError::new(
+                    422,
+                    "unsupported_tool",
+                    format!("{} does not take {} jobs", cfg.name, tool.as_str()),
+                ));
+            }
+            if let Some(t) = h.live.borrow().toolhead.as_ref().and_then(|t| t.tool)
+                && t != tool
+            {
+                return Err(ApiError::invalid(format!(
+                    "the printer reports a {} toolhead, not {}",
+                    t.as_str(),
+                    tool.as_str()
+                )));
+            }
+            let f = body.filament.filter(|s| !s.trim().is_empty()).map(|f| f.trim().to_ascii_lowercase());
+            let n = body.nozzle.filter(|s| !s.trim().is_empty()).map(|n| n.trim().to_string());
+            if tool == Tool::Fdm {
+                let (Some(_), Some(n)) = (&f, &n) else {
+                    return Err(ApiError::invalid("state=ready requires filament and nozzle"));
+                };
+                if !cfg.nozzles.is_empty() && !cfg.nozzles.iter().any(|x| x == n) {
+                    return Err(ApiError::invalid(format!("nozzle {n:?} is not one of {:?}", cfg.nozzles)));
+                }
             }
             if h.live.borrow().current_job.is_some() {
                 return Err(ApiError::new(409, "printer_busy", "a print is running; the bed is not clear"));
             }
             Readiness {
                 state: "ready".into(),
-                filament: Some(f.trim().to_ascii_lowercase()),
-                nozzle: Some(n.trim().into()),
+                tool: Some(tool),
+                filament: f,
+                nozzle: n,
                 reason: body.reason,
                 confirmed_by: Some(p.who()),
                 confirmed_at: Some(now.clone()),
@@ -582,9 +608,26 @@ fn idem_key(p: &Principal, headers: &HeaderMap) -> R<Option<String>> {
     }
 }
 
-fn validate_requirements(st: &AppState, printer_id: &str, req: &Requirements) -> R<()> {
+/// Check and normalise requirements (lowercase filament; laser/CNC jobs carry no nozzle or filament).
+fn validate_requirements(st: &AppState, printer_id: &str, req: &Requirements) -> R<Requirements> {
     let cfg =
         st.core.cfg.printer(printer_id).ok_or_else(|| ApiError::invalid(format!("unknown printer {printer_id:?}")))?;
+    if !cfg.supports(req.tool) {
+        return Err(ApiError::new(
+            422,
+            "unsupported_tool",
+            format!("{} does not take {} jobs", cfg.name, req.tool.as_str()),
+        ));
+    }
+    if req.tool != Tool::Fdm {
+        if req.laser_w.is_some() && req.tool != Tool::Laser {
+            return Err(ApiError::invalid("requirements.laser_w only applies to laser jobs"));
+        }
+        return Ok(Requirements { nozzle: String::new(), filament: String::new(), ..req.clone() });
+    }
+    if req.laser_w.is_some() {
+        return Err(ApiError::invalid("requirements.laser_w only applies to laser jobs"));
+    }
     if req.nozzle.trim().is_empty() || req.filament.trim().is_empty() {
         return Err(ApiError::invalid("requirements.nozzle and requirements.filament are required"));
     }
@@ -595,7 +638,11 @@ fn validate_requirements(st: &AppState, printer_id: &str, req: &Requirements) ->
             format!("{} does not take a {} nozzle (known: {:?})", cfg.name, req.nozzle, cfg.nozzles),
         ));
     }
-    Ok(())
+    Ok(Requirements {
+        filament: req.filament.trim().to_ascii_lowercase(),
+        nozzle: req.nozzle.trim().to_string(),
+        ..req.clone()
+    })
 }
 
 /// 409 unless a job with these requirements could start immediately (used with require_ready).
@@ -684,7 +731,7 @@ async fn submit_job(State(st): State<AppState>, p: Principal, headers: HeaderMap
     }
     let sub = submit.ok_or_else(|| ApiError::invalid("missing part \"job\""))?;
     let (tmp, sha, size, fname) = file.ok_or_else(|| ApiError::invalid("missing part \"file\""))?;
-    validate_requirements(&st, &sub.printer, &sub.requirements)?;
+    let req = validate_requirements(&st, &sub.printer, &sub.requirements)?;
     if let Some(want) = &sub.sha256
         && !want.eq_ignore_ascii_case(&sha)
     {
@@ -716,38 +763,59 @@ async fn submit_job(State(st): State<AppState>, p: Principal, headers: HeaderMap
             format!("the G-code was sliced for {model:?}, not for {} (accepted: {:?})", pcfg.id, pcfg.sliced_for),
         ));
     }
-    if let Some(n) = &parsed.nozzle_diameter
-        && !queue::readiness_block(
-            &sub.requirements,
-            &Readiness {
-                state: "ready".into(),
-                nozzle: Some(n.clone()),
-                filament: Some(sub.requirements.filament.clone()),
-                ..Readiness::unknown()
-            },
-        )
-        .is_none()
+    if let Some(t) = &parsed.tool
+        && t != req.tool.as_str()
     {
         return Err(ApiError::new(
             422,
             "requirements_mismatch",
-            format!("the G-code was sliced for a {n} nozzle but requirements.nozzle is {}", sub.requirements.nozzle),
+            format!("the G-code header says tool {t} but requirements.tool is {}", req.tool.as_str()),
         ));
     }
-    if let Some(ft) = &parsed.filament_type
-        && !ft.eq_ignore_ascii_case(sub.requirements.filament.trim())
-    {
-        return Err(ApiError::new(
-            422,
-            "requirements_mismatch",
-            format!("the G-code was sliced for {ft} but requirements.filament is {}", sub.requirements.filament),
-        ));
-    }
-    if let Some(e) = a.bounds_error(&pcfg.build_volume, pcfg.bounds_tolerance_mm) {
-        return Err(ApiError::new(422, "out_of_bounds", e));
+    if req.tool == Tool::Fdm {
+        if let Some(n) = &parsed.nozzle_diameter
+            && !queue::same_nozzle(n, &req.nozzle)
+        {
+            return Err(ApiError::new(
+                422,
+                "requirements_mismatch",
+                format!("the G-code was sliced for a {n} nozzle but requirements.nozzle is {}", req.nozzle),
+            ));
+        }
+        if let Some(ft) = &parsed.filament_type
+            && !ft.eq_ignore_ascii_case(&req.filament)
+        {
+            return Err(ApiError::new(
+                422,
+                "requirements_mismatch",
+                format!("the G-code was sliced for {ft} but requirements.filament is {}", req.filament),
+            ));
+        }
+        if a.spindle_commands > 0 {
+            return Err(ApiError::new(
+                422,
+                "requirements_mismatch",
+                "the G-code switches on a laser or spindle (M3/M4) but requirements.tool is fdm",
+            ));
+        }
+        if let Some(e) = a.bounds_error(&pcfg.build_volume, pcfg.bounds_tolerance_mm) {
+            return Err(ApiError::new(422, "out_of_bounds", e));
+        }
+    } else {
+        if a.extrusion_moves > 0 {
+            return Err(ApiError::new(
+                422,
+                "requirements_mismatch",
+                format!("the G-code extrudes filament but requirements.tool is {}", req.tool.as_str()),
+            ));
+        }
+        let area = pcfg.work_area(req.tool);
+        if let Some(e) = a.work_area_error(area.x, area.y, pcfg.bounds_tolerance_mm) {
+            return Err(ApiError::new(422, "out_of_bounds", e));
+        }
     }
     if sub.require_ready {
-        check_ready_now(&st, &sub.printer, &sub.requirements, None)?;
+        check_ready_now(&st, &sub.printer, &req, None)?;
     }
     // store content-addressed
     let rel = store_rel("files", &sha, "gcode");
@@ -772,18 +840,16 @@ async fn submit_job(State(st): State<AppState>, p: Principal, headers: HeaderMap
     }
     let id = format!("j_{}", ulid::Ulid::generate());
     let name = sub.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| fname.clone());
-    let metadata = sub.metadata.clone().or(a.metadata.clone());
+    let mut metadata = sub.metadata.clone().or(a.metadata.clone());
+    // What uckprint measured, not what the client claims.
+    metadata.work_bounds_mm = a.metadata.work_bounds_mm;
     let new = NewJob {
         id: id.clone(),
         printer: sub.printer.clone(),
         name,
         hold: sub.hold,
         position: sub.position,
-        requirements: Requirements {
-            filament: sub.requirements.filament.trim().to_ascii_lowercase(),
-            nozzle: sub.requirements.nozzle.trim().to_string(),
-            ..sub.requirements.clone()
-        },
+        requirements: req,
         source: sub.source.clone(),
         metadata,
         file_name: fname,
@@ -857,7 +923,14 @@ async fn reprint_job(
         return Err(ApiError::new(410, "gone", "the G-code of that job is no longer stored"));
     }
     let req = body.requirements.unwrap_or(src.requirements.clone());
-    validate_requirements(&st, &src.printer, &req)?;
+    let req = validate_requirements(&st, &src.printer, &req)?;
+    if req.tool != src.requirements.tool {
+        return Err(ApiError::new(
+            422,
+            "requirements_mismatch",
+            format!("the G-code is a {} job; a reprint cannot change the tool", src.requirements.tool.as_str()),
+        ));
+    }
     if body.require_ready {
         check_ready_now(&st, &src.printer, &req, None)?;
     }

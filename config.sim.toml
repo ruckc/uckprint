@@ -20,6 +20,9 @@ build_volume = { x = 320, y = 350, z = 325 }
 nozzles = ["0.4"]
 sliced_for = ["uckslice Snapmaker 2.0 A350"]
 sim_line_delay_ms = 5
+detect_toolhead = true
+sim_toolhead = "3DP"
+laser = {}
 
 [[cameras]]
 id = "ender5-cam"

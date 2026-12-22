@@ -169,17 +169,27 @@ fn job_from_row(r: &Row) -> rusqlite::Result<Job> {
     })
 }
 
+/// Create the schema and add columns introduced after the first release.
+fn migrate(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    let has_tool: bool = conn.prepare("SELECT 1 FROM pragma_table_info('readiness') WHERE name='tool'")?.exists([])?;
+    if !has_tool {
+        conn.execute_batch("ALTER TABLE readiness ADD COLUMN tool TEXT")?;
+    }
+    Ok(())
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -458,7 +468,7 @@ impl Db {
         Ok(self
             .c()
             .query_row(
-                "SELECT state, filament, nozzle, reason, confirmed_by, confirmed_at, updated_at FROM readiness \
+                "SELECT state, filament, nozzle, reason, confirmed_by, confirmed_at, updated_at, tool FROM readiness \
                  WHERE printer=?",
                 [printer],
                 |r| {
@@ -470,6 +480,9 @@ impl Db {
                         confirmed_by: r.get(4)?,
                         confirmed_at: r.get(5)?,
                         updated_at: r.get(6)?,
+                        tool: r
+                            .get::<_, Option<String>>(7)?
+                            .and_then(|t| serde_json::from_value(serde_json::Value::String(t)).ok()),
                     })
                 },
             )
@@ -479,11 +492,21 @@ impl Db {
 
     pub fn set_readiness(&self, printer: &str, r: &Readiness) -> Result<()> {
         self.c().execute(
-            "INSERT INTO readiness(printer, state, filament, nozzle, reason, confirmed_by, confirmed_at, updated_at) \
-             VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(printer) DO UPDATE SET state=excluded.state, \
+            "INSERT INTO readiness(printer, state, filament, nozzle, reason, confirmed_by, confirmed_at, updated_at, tool) \
+             VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(printer) DO UPDATE SET state=excluded.state, \
              filament=excluded.filament, nozzle=excluded.nozzle, reason=excluded.reason, \
-             confirmed_by=excluded.confirmed_by, confirmed_at=excluded.confirmed_at, updated_at=excluded.updated_at",
-            params![printer, r.state, r.filament, r.nozzle, r.reason, r.confirmed_by, r.confirmed_at, r.updated_at],
+             confirmed_by=excluded.confirmed_by, confirmed_at=excluded.confirmed_at, updated_at=excluded.updated_at, tool=excluded.tool",
+            params![
+                printer,
+                r.state,
+                r.filament,
+                r.nozzle,
+                r.reason,
+                r.confirmed_by,
+                r.confirmed_at,
+                r.updated_at,
+                r.tool.map(|t| t.as_str())
+            ],
         )?;
         Ok(())
     }

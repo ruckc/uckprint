@@ -20,7 +20,7 @@ use crate::{
     core::Core,
     gcode,
     marlin::{self, Reply},
-    model::{JobState, Progress},
+    model::{JobState, Progress, Tool, Toolhead},
     queue::{self, Gate},
     sim,
 };
@@ -42,6 +42,10 @@ pub struct Live {
     pub current_job: Option<String>,
     /// Live progress of the running job (fresher than the stored copy).
     pub progress: Option<Progress>,
+    /// Toolhead reported by the firmware (`detect_toolhead`).
+    pub toolhead: Option<Toolhead>,
+    /// Enclosure door state (`enclosure`); None until known.
+    pub door_open: Option<bool>,
 }
 
 impl Live {
@@ -50,6 +54,9 @@ impl Live {
             online: self.connection == "connected",
             busy: self.current_job.is_some() || self.state != "idle",
             queue_paused,
+            detected_tool: self.toolhead.as_ref().and_then(|t| t.tool),
+            detected_laser_w: self.toolhead.as_ref().and_then(|t| t.laser_w),
+            door_open: self.door_open == Some(true),
         }
     }
 }
@@ -145,6 +152,7 @@ struct Conn {
     timeouts: u32,
     autoreport: bool,
     last_poll: Instant,
+    last_door_poll: Instant,
     reader: tokio::task::JoinHandle<()>,
 }
 
@@ -177,6 +185,9 @@ struct Running {
     estimate: Option<u64>,
     last_saved: (Instant, f64),
     cancel: Option<(String, Option<String>)>,
+    tool: Tool,
+    /// Last `M3`/`M4` sent (repeated on resume); None after `M5`.
+    spindle: Option<String>,
 }
 
 impl Running {
@@ -236,6 +247,8 @@ pub fn spawn(core: Arc<Core>, cfg: PrinterConfig) -> PrinterHandle {
         capabilities: BTreeMap::new(),
         current_job: None,
         progress: None,
+        toolhead: None,
+        door_open: None,
     };
     let (live_tx, live_rx) = watch::channel(live.clone());
     let actor = Actor {
@@ -303,6 +316,8 @@ impl Actor {
             let opts = sim::SimOptions {
                 line_delay: Duration::from_millis(self.cfg.sim_line_delay_ms),
                 resend_every: self.cfg.sim_resend_every,
+                toolhead: self.cfg.sim_toolhead.clone(),
+                enclosure_open: self.cfg.sim_enclosure.as_deref().map(|d| d == "open"),
                 ..Default::default()
             };
             let (r, w) = tokio::io::split(sim::spawn(opts));
@@ -365,6 +380,7 @@ impl Actor {
                     timeouts: 0,
                     autoreport: false,
                     last_poll: now,
+                    last_door_poll: now,
                     reader,
                 });
                 self.live.error = None;
@@ -390,6 +406,8 @@ impl Actor {
         self.live.state = "offline";
         self.live.error = Some(why.to_string());
         self.live.heaters.clear();
+        self.live.toolhead = None;
+        self.live.door_open = None;
         self.next_connect = Instant::now() + Duration::from_secs(10);
     }
 
@@ -465,13 +483,26 @@ impl Actor {
                     j.paused_since = Some(Instant::now());
                     let id = j.id.clone();
                     let _ = self.core.db.set_progress(&id, &j.progress());
-                    c.prio.extend(self.cfg.pause_gcode.iter().cloned());
+                    if j.tool.uses_spindle() {
+                        c.prio.push_back("M5".into());
+                        c.prio.extend(self.cfg.tool(j.tool).map(|t| t.pause_gcode.clone()).unwrap_or_default());
+                        if self.cfg.detect_toolhead {
+                            c.prio.push_back("M1006".into());
+                        }
+                    } else {
+                        c.prio.extend(self.cfg.pause_gcode.iter().cloned());
+                    }
                     self.live.state = "paused";
                     let _ = self.core.transition(&id, None, JobState::Paused, None, None);
                     continue;
                 }
                 RunPhase::Cancelling => {
-                    c.prio.extend(self.cfg.cancel_gcode.iter().cloned());
+                    if j.tool.uses_spindle() {
+                        c.prio.push_back("M5".into());
+                        c.prio.extend(self.cfg.tool(j.tool).map(|t| t.cancel_gcode.clone()).unwrap_or_default());
+                    } else {
+                        c.prio.extend(self.cfg.cancel_gcode.iter().cloned());
+                    }
                     let (by, reason) = j.cancel.clone().unwrap_or(("unknown".into(), None));
                     self.end_job(JobState::Cancelled, None, Some(&by), reason.as_deref());
                     continue;
@@ -493,6 +524,11 @@ impl Actor {
                                 }
                                 if let Some(cmd) = gcode::command_of(&l) {
                                     let cmd = cmd.to_string();
+                                    match gcode::code_of(&cmd).as_str() {
+                                        "M3" | "M4" => j.spindle = Some(cmd.clone()),
+                                        "M5" => j.spindle = None,
+                                        _ => {}
+                                    }
                                     return self.write_numbered(&cmd, Kind::Job).await;
                                 }
                             }
@@ -518,6 +554,10 @@ impl Actor {
         let Some(c) = self.conn.as_mut() else { return };
         c.last_rx = Instant::now();
         debug!(printer = %self.cfg.id, "<< {line}");
+        if let Some(s) = marlin::parse_snapmaker(line) {
+            self.on_snapmaker(s);
+            return;
+        }
         match marlin::parse_line(line) {
             Reply::Ok(temps) => {
                 if let Some(t) = temps {
@@ -532,6 +572,12 @@ impl Actor {
                         c.phase = Phase::Ready;
                         if c.autoreport {
                             c.prio.push_back("M155 S2".into());
+                        }
+                        if self.cfg.detect_toolhead {
+                            c.prio.push_back("M1006".into());
+                        }
+                        if self.cfg.enclosure {
+                            c.prio.push_back("M1010".into());
                         }
                         c.prio.extend(self.cfg.connect_gcode.iter().cloned());
                         self.live.connection = "connected";
@@ -598,6 +644,42 @@ impl Actor {
         }
     }
 
+    fn on_snapmaker(&mut self, s: marlin::Snap) {
+        use marlin::Snap;
+        match s {
+            Snap::ToolHead(name) => {
+                let t = marlin::toolhead(&name);
+                if self.live.toolhead.as_ref().map(|o| (&o.name, o.tool)) != Some((&t.name, t.tool)) {
+                    info!(printer = %self.cfg.id, toolhead = %t.name, "toolhead detected");
+                    self.core.events.publish("printer.toolhead", Some(&self.cfg.id), json!({ "toolhead": t }));
+                }
+                self.live.toolhead = Some(t);
+            }
+            Snap::OutputOn(on) => {
+                if let Some(t) = self.live.toolhead.as_mut() {
+                    t.output_on = Some(on);
+                }
+            }
+            Snap::FocusHeight(h) => {
+                if let Some(t) = self.live.toolhead.as_mut() {
+                    t.focus_height_mm = Some(h);
+                }
+            }
+            Snap::NoEnclosure => self.live.door_open = None,
+            Snap::DoorOpen(open) => {
+                let was = self.live.door_open.replace(open);
+                if was != Some(open) {
+                    self.core.events.publish("printer.enclosure", Some(&self.cfg.id), json!({ "door_open": open }));
+                }
+                let running = self.job.as_ref().filter(|j| j.tool.uses_spindle() && j.phase == RunPhase::Printing);
+                if open && let Some(id) = running.map(|j| j.id.clone()) {
+                    warn!(printer = %self.cfg.id, "enclosure door opened during a laser/CNC job: pausing");
+                    let _ = self.job_action(&id, JobAction::Pause, "printer", Some("enclosure door opened"));
+                }
+            }
+        }
+    }
+
     // ---- timers -------------------------------------------------------------------------------
 
     /// Follow the persisted released/claimed state (set by the CLI or API).
@@ -661,6 +743,15 @@ impl Actor {
                             return;
                         }
                     }
+                    let spindle_job = self.job.as_ref().is_some_and(|j| j.tool.uses_spindle());
+                    if self.cfg.enclosure
+                        && (self.job.is_none() || spindle_job)
+                        && now.duration_since(c.last_door_poll) > Duration::from_secs(5)
+                        && !c.prio.iter().any(|p| p == "M1010")
+                    {
+                        c.last_door_poll = now;
+                        c.prio.push_back("M1010".into());
+                    }
                     let poll = if self.job.is_some() { 5 } else { 2 };
                     if !c.autoreport
                         && now.duration_since(c.last_poll) > Duration::from_secs(poll)
@@ -694,6 +785,7 @@ impl Actor {
                 json!({
                     "state": self.live.state, "connection": self.live.connection, "heaters": self.live.heaters,
                     "current_job": self.live.current_job,
+                    "toolhead": self.live.toolhead, "door_open": self.live.door_open,
                     "progress": self.job.as_ref().map(|j| j.progress()),
                 }),
             );
@@ -736,6 +828,15 @@ impl Actor {
         }
         let _ = core.needs_reset(&pid, &format!("job {} started", job.id));
         let _ = core.transition(&job.id, None, JobState::Printing, None, None);
+        if job.requirements.tool.uses_spindle()
+            && let Some(c) = self.conn.as_mut()
+        {
+            c.prio.push_back("M5".into());
+            if self.cfg.enclosure {
+                // Let the firmware itself pause and cap laser power when the door opens.
+                c.prio.push_back("M1010 S1".into());
+            }
+        }
         info!(printer = %pid, job = %job.id, "print started");
         self.live.state = "printing";
         self.live.current_job = Some(job.id.clone());
@@ -754,11 +855,22 @@ impl Actor {
             estimate: job.metadata.estimated_time_s,
             last_saved: (Instant::now(), 0.0),
             cancel: None,
+            tool: job.requirements.tool,
+            spindle: None,
         });
     }
 
     fn end_job(&mut self, to: JobState, error: Option<&str>, by: Option<&str>, reason: Option<&str>) {
         let Some(j) = self.job.take() else { return };
+        if j.tool.uses_spindle()
+            && let Some(c) = self.conn.as_mut()
+        {
+            // Whatever the outcome, the laser/spindle goes off first.
+            c.prio.push_front("M5".into());
+            if self.cfg.detect_toolhead {
+                c.prio.push_back("M1006".into());
+            }
+        }
         let mut p = j.progress();
         if to == JobState::Completed {
             p.percent = 100.0;
@@ -788,6 +900,9 @@ impl Actor {
             return Err(conflict("conflict", "the job is not running on this printer"));
         };
         let core = self.core.clone();
+        if action == JobAction::Resume && j.tool.uses_spindle() && self.live.door_open == Some(true) {
+            return Err(conflict("door_open", "close the enclosure door before resuming a laser/CNC job"));
+        }
         match (action, j.phase) {
             (JobAction::Pause, RunPhase::Printing) => {
                 j.phase = RunPhase::Pausing;
@@ -800,7 +915,13 @@ impl Actor {
                     j.paused_total += p.elapsed();
                 }
                 if let Some(c) = self.conn.as_mut() {
-                    c.prio.extend(self.cfg.resume_gcode.iter().cloned());
+                    if j.tool.uses_spindle() {
+                        c.prio.extend(self.cfg.tool(j.tool).map(|t| t.resume_gcode.clone()).unwrap_or_default());
+                        // The pause switched the laser/spindle off; restore the output the job last set.
+                        c.prio.extend(j.spindle.clone());
+                    } else {
+                        c.prio.extend(self.cfg.resume_gcode.iter().cloned());
+                    }
                 }
                 self.live.state = "printing";
                 let _ = core.transition(job_id, None, JobState::Printing, Some(actor), reason);

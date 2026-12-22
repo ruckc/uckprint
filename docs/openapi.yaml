@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: uckprint API
-  version: 1.0.0-draft.3
+  version: 1.0.0-draft.4
   description: |
     Printer host for the owner's 3D printers (OctoPrint replacement). uckslice submits jobs,
     monitors printers and proxies cameras through this API. See docs/api.md for the model.
@@ -488,7 +488,7 @@ components:
         code:
           type: string
           enum: [unauthorized, forbidden, not_found, invalid_request, invalid_gcode, requirements_mismatch,
-                 out_of_bounds, printer_not_ready, printer_busy, printer_offline, conflict, too_large,
+                 out_of_bounds, unsupported_tool, printer_not_ready, printer_busy, printer_offline, conflict, too_large,
                  camera_unavailable, gone, internal]
         blocked_reason:
           $ref: "#/components/schemas/BlockedReason"
@@ -514,6 +514,9 @@ components:
       required: [state]
       properties:
         state: {type: string, enum: [ready, needs_reset]}
+        tool:
+          oneOf: [{$ref: "#/components/schemas/Tool"}, {type: "null"}]
+          description: Declared mounted tool; null means fdm
         filament: {type: [string, "null"], description: "Filament id, uckslice vocabulary: pla, petg, abs, asa"}
         nozzle: {type: [string, "null"], examples: ["0.4"]}
         reason: {type: [string, "null"], examples: ["job j_01JF... completed"]}
@@ -526,8 +529,10 @@ components:
       required: [state]
       properties:
         state: {type: string, enum: [ready, needs_reset]}
-        filament: {type: string}
-        nozzle: {type: string}
+        tool:
+          $ref: "#/components/schemas/Tool"
+        filament: {type: string, description: "Required when tool is fdm (the default)"}
+        nozzle: {type: string, description: "Required when tool is fdm (the default)"}
         reason: {type: string}
 
     Printer:
@@ -549,6 +554,15 @@ components:
             y: {type: number}
             z: {type: number}
         nozzles: {type: array, items: {type: string}, description: Nozzle sizes this printer accepts}
+        tools: {type: array, items: {$ref: "#/components/schemas/Tool"}, description: Job tools this printer accepts}
+        toolhead:
+          oneOf: [{$ref: "#/components/schemas/Toolhead"}, {type: "null"}]
+          description: Toolhead reported by the firmware (Snapmaker M1006); null if not detected
+        enclosure:
+          type: [object, "null"]
+          description: Present when an enclosure is configured
+          properties:
+            door_open: {type: [boolean, "null"], description: "From M1010; null until known"}
         connection:
           type: string
           enum: [disconnected, connecting, connected, error, released]
@@ -572,15 +586,42 @@ components:
 
     BlockedReason:
       type: [string, "null"]
-      enum: [null, printer_busy, needs_reset, filament_mismatch, nozzle_mismatch, printer_offline,
-             queue_paused, held, waiting_turn]
+      enum: [null, printer_busy, needs_reset, filament_mismatch, nozzle_mismatch, tool_mismatch, door_open,
+             printer_offline, queue_paused, held, waiting_turn]
+      description: |
+        tool_mismatch: the job's tool (or laser_w) differs from the declared or detected toolhead.
+        door_open: a laser/CNC job while the enclosure door is open.
+
+    Tool:
+      type: string
+      enum: [fdm, laser, cnc]
+      default: fdm
+
+    Toolhead:
+      type: object
+      properties:
+        tool:
+          oneOf: [{$ref: "#/components/schemas/Tool"}, {type: "null"}]
+          description: null for a head uckprint does not know
+        name: {type: string, examples: ["3DP", "LASER", "10W LASER", "CNC"], description: "The firmware's name"}
+        laser_w: {type: number, examples: [1.6, 10]}
+        output_on: {type: boolean, description: Laser output on at the last M1006 query}
+        focus_height_mm: {type: number}
 
     Requirements:
       type: object
-      required: [nozzle, filament]
+      description: |
+        fdm jobs need nozzle and filament. laser and cnc jobs carry neither (they are dropped) and are refused with
+        422 unsupported_tool by printers without that tool.
       properties:
-        nozzle: {type: string, examples: ["0.4"]}
-        filament: {type: string, examples: [pla, petg, abs, asa], description: uckslice filament id (lowercase)}
+        tool:
+          $ref: "#/components/schemas/Tool"
+        nozzle: {type: string, examples: ["0.4"], description: Required for fdm}
+        filament: {type: string, examples: [pla, petg, abs, asa], description: "Required for fdm; uckslice filament id"}
+        laser_w:
+          type: number
+          examples: [1.6, 10]
+          description: Laser only. Module power the G-code was made for; must match the detected toolhead.
         bed_temp_c: {type: number}
         nozzle_temp_c: {type: number}
 
@@ -621,6 +662,17 @@ components:
         max_z_mm: {type: number}
         slicer: {type: string, examples: ["OrcaSlicer 2.5.4 (uckslice)"]}
         sliced_for: {type: string, description: Printer id/profile parsed from the header}
+        nozzle_diameter: {type: string}
+        filament_type: {type: string}
+        tool: {type: string, description: "From a `;tool: laser` header line; must equal requirements.tool"}
+        work_bounds_mm:
+          type: array
+          items: {type: number}
+          minItems: 4
+          maxItems: 4
+          description: |
+            Laser/CNC: [x_min, y_min, x_max, y_max] of moves made while the output is on, as measured by uckprint,
+            in the job's own coordinates (relative to the work origin set on the machine).
 
     Job:
       type: object
@@ -724,7 +776,8 @@ components:
 
     EventType:
       type: string
-      enum: [printer.state, printer.status, printer.readiness, printer.owner, job.created, job.state, job.progress,
+      enum: [printer.state, printer.status, printer.readiness, printer.owner, printer.toolhead, printer.enclosure,
+             job.created, job.state, job.progress,
              queue.changed, resync]
 
     Event:

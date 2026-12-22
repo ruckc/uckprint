@@ -37,6 +37,30 @@ port = "sim"
 build_volume = { x = 200, y = 200, z = 200 }
 sim_resend_every = 7
 
+[[printers]]
+id = "sm"
+name = "Sim Snapmaker with 10W laser"
+port = "sim"
+build_volume = { x = 320, y = 350, z = 325 }
+nozzles = ["0.4"]
+detect_toolhead = true
+enclosure = true
+sim_toolhead = "10W LASER"
+sim_enclosure = "closed"
+sim_line_delay_ms = 20
+laser = { work_area = { x = 300, y = 300 } }
+
+[[printers]]
+id = "sm-open"
+name = "Sim Snapmaker, enclosure door open"
+port = "sim"
+build_volume = { x = 320, y = 350, z = 325 }
+detect_toolhead = true
+enclosure = true
+sim_toolhead = "10W LASER"
+sim_enclosure = "open"
+laser = {}
+
 [[cameras]]
 id = "cam"
 name = "Test camera"
@@ -489,4 +513,143 @@ async fn release_and_claim() {
     let (st, _) = s.send(reqwest::Method::POST, "/printers/ender5/actions", json!({"action": "claim"})).await;
     assert_eq!(st, 202);
     s.wait_connected("ender5").await;
+}
+
+/// uckslice-style laser G-code: M5 before every travel, `M3 S<0-255>` before each burn.
+fn laser_gcode(segments: usize, size: f64) -> String {
+    let mut g = String::from(";uckslice laser\n;tool: laser\n;mode: vector\n");
+    g += &format!(";bounds: 0,0,{size},{size}\nG21\nG90\nM5\n");
+    for i in 0..segments {
+        let y = (i % 50) as f64 * size / 50.0;
+        g += &format!("M5\nG0 X0 Y{y:.2}\nM3 S128\n");
+        for k in 1..=6 {
+            g += &format!("G1 X{:.2} Y{y:.2} F1200\n", size * k as f64 / 6.0);
+        }
+    }
+    g += "M5\n";
+    g
+}
+
+impl Server {
+    async fn laser_ready(&self, printer: &str) -> (StatusCode, Value) {
+        self.send(
+            reqwest::Method::PUT,
+            &format!("/printers/{printer}/readiness"),
+            json!({"state": "ready", "tool": "laser"}),
+        )
+        .await
+    }
+    /// Ask the firmware (M1006 via the console) until it reports the laser on.
+    async fn laser_on_while_printing(&self, printer: &str) {
+        for _ in 0..50 {
+            let (st, e) = self
+                .send(
+                    reqwest::Method::POST,
+                    &format!("/printers/{printer}/gcode"),
+                    json!({"lines": ["M1006"], "while_printing": true}),
+                )
+                .await;
+            assert_eq!(st, 202, "{e}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if self.get(&format!("/printers/{printer}")).await["toolhead"]["output_on"] == json!(true) {
+                return;
+            }
+        }
+        panic!("{printer}: the laser never reported on");
+    }
+    async fn toolhead(&self, printer: &str, f: impl Fn(&Value) -> bool) -> Value {
+        for _ in 0..200 {
+            let t = self.get(&format!("/printers/{printer}")).await["toolhead"].clone();
+            if f(&t) {
+                return t;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{printer}: toolhead never matched: {}", self.get(&format!("/printers/{printer}")).await);
+    }
+}
+
+#[tokio::test]
+async fn laser_jobs() {
+    let s = server().await;
+    s.wait_connected("sm").await;
+    let th = s.toolhead("sm", |t| t["name"] == "10W LASER").await;
+    assert_eq!((th["tool"].as_str(), th["laser_w"].as_f64()), (Some("laser"), Some(10.0)));
+    let p = s.get("/printers/sm").await;
+    assert_eq!(p["tools"], json!(["fdm", "laser"]));
+    for _ in 0..100 {
+        if s.get("/printers/sm").await["enclosure"]["door_open"] == json!(false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(s.get("/printers/sm").await["enclosure"]["door_open"], json!(false));
+
+    let laser = |printer: &str, w: f64| json!({"printer": printer, "requirements": {"tool": "laser", "laser_w": w}});
+    // printers without a laser section refuse laser jobs
+    let (st, e) = s.submit(laser("ender5", 10.0), laser_gcode(5, 50.0), None).await;
+    assert_eq!((st, e["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("unsupported_tool")), "{e}");
+    // laser G-code submitted as an FDM job: refused by the header, and by M3 without a header
+    let (st, e) = s.submit(job_json("sm"), laser_gcode(5, 50.0), None).await;
+    assert_eq!((st, e["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("requirements_mismatch")), "{e}");
+    let headerless: String =
+        laser_gcode(5, 50.0).lines().filter(|l| !l.starts_with(';')).map(|l| format!("{l}\n")).collect();
+    let (st, e) = s.submit(job_json("sm"), headerless, None).await;
+    assert_eq!((st, e["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("requirements_mismatch")), "{e}");
+    // FDM G-code submitted as a laser job
+    let (st, e) = s.submit(laser("sm", 10.0), gcode("x", 20, 50.0), None).await;
+    assert_eq!((st, e["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("requirements_mismatch")), "{e}");
+    // larger than the laser work area (300 x 300)
+    let (st, e) = s.submit(laser("sm", 10.0), laser_gcode(5, 310.0), None).await;
+    assert_eq!((st, e["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_bounds")), "{e}");
+
+    // generated for a 1.6 W module: waits with tool_mismatch while the 10 W head is mounted
+    let (st, wrong) = s.submit(laser("sm", 1.6), laser_gcode(5, 50.0), None).await;
+    assert_eq!(st, 201, "{wrong}");
+    assert_eq!(wrong["requirements"], json!({"tool": "laser", "laser_w": 1.6}));
+    assert_eq!(wrong["metadata"]["work_bounds_mm"], json!([0.0, 0.0, 50.0, 4.0]));
+    let wid = wrong["id"].as_str().unwrap().to_string();
+    // declaring FDM readiness contradicts the detected laser head
+    let (st, e) = s.ready("sm", "pla", "0.4").await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+    let (st, r) = s.laser_ready("sm").await;
+    assert_eq!((st, r["tool"].as_str()), (StatusCode::OK, Some("laser")), "{r}");
+    assert_eq!(s.get(&format!("/jobs/{wid}")).await["blocked_reason"], "tool_mismatch");
+    let (st, _) = s.send(reqwest::Method::POST, &format!("/jobs/{wid}/actions"), json!({"action": "cancel"})).await;
+    assert_eq!(st, 202);
+
+    // the right job runs; pause switches the laser off, resume restores the last M3, cancel switches it off
+    let (st, job) = s.submit(laser("sm", 10.0), laser_gcode(400, 50.0), None).await;
+    assert_eq!(st, 201, "{job}");
+    let id = job["id"].as_str().unwrap().to_string();
+    s.wait_job(&id, "printing").await;
+    s.laser_on_while_printing("sm").await;
+    let (st, _) = s.send(reqwest::Method::POST, &format!("/jobs/{id}/actions"), json!({"action": "pause"})).await;
+    assert_eq!(st, 202);
+    s.wait_job(&id, "paused").await;
+    s.toolhead("sm", |t| t["output_on"] == json!(false)).await;
+    let (st, _) = s.send(reqwest::Method::POST, &format!("/jobs/{id}/actions"), json!({"action": "resume"})).await;
+    assert_eq!(st, 202);
+    s.wait_job(&id, "printing").await;
+    s.laser_on_while_printing("sm").await;
+    let (st, _) = s.send(reqwest::Method::POST, &format!("/jobs/{id}/actions"), json!({"action": "cancel"})).await;
+    assert_eq!(st, 202);
+    s.wait_job(&id, "cancelled").await;
+    s.toolhead("sm", |t| t["output_on"] == json!(false)).await;
+
+    // an open enclosure door blocks laser jobs
+    s.wait_connected("sm-open").await;
+    s.toolhead("sm-open", |t| t["tool"] == "laser").await;
+    let (st, r) = s.laser_ready("sm-open").await;
+    assert_eq!(st, 200, "{r}");
+    let mut j = laser("sm-open", 10.0);
+    j["require_ready"] = json!(true);
+    for _ in 0..100 {
+        if s.get("/printers/sm-open").await["enclosure"]["door_open"] == json!(true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (st, e) = s.submit(j, laser_gcode(5, 50.0), None).await;
+    assert_eq!((st, e["blocked_reason"].as_str()), (StatusCode::CONFLICT, Some("door_open")), "{e}");
 }

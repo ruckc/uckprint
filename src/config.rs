@@ -71,6 +71,19 @@ pub struct PrinterConfig {
     /// Sent when a running print is cancelled.
     #[serde(default = "default_cancel_gcode")]
     pub cancel_gcode: Vec<String>,
+    /// Laser module support (Snapmaker). Absent: laser jobs are refused with 422 unsupported_tool.
+    #[serde(default)]
+    pub laser: Option<ToolConfig>,
+    /// CNC module support (Snapmaker). Absent: CNC jobs are refused.
+    #[serde(default)]
+    pub cnc: Option<ToolConfig>,
+    /// Ask the firmware which toolhead is mounted (Snapmaker `M1006`) after connecting and after laser/CNC jobs.
+    #[serde(default)]
+    pub detect_toolhead: bool,
+    /// A Snapmaker enclosure is fitted: poll its door (`M1010`), refuse to start laser jobs while it is open, pause
+    /// laser jobs when it opens, and enable the firmware's own door check (`M1010 S1`) when a laser job starts.
+    #[serde(default)]
+    pub enclosure: bool,
     /// Seconds without any reply while waiting for `ok` before the line is considered lost.
     #[serde(default = "default_comm_timeout")]
     pub comm_timeout_s: u64,
@@ -80,6 +93,37 @@ pub struct PrinterConfig {
     /// Simulator only: reject every Nth line with a checksum error (exercises resends).
     #[serde(default)]
     pub sim_resend_every: Option<u64>,
+    /// Simulator only: toolhead reported by M1006 (e.g. `3DP`, `10W LASER`, `CNC`); None: M1006 is unknown.
+    #[serde(default)]
+    pub sim_toolhead: Option<String>,
+    /// Simulator only: enclosure door state reported by M1010 (`open` or `closed`); None: no enclosure.
+    #[serde(default)]
+    pub sim_enclosure: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+pub struct Area {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Per-tool settings for laser and CNC heads. uckprint always sends `M5` (laser/spindle off) before these on pause
+/// and cancel, and after any laser/CNC job ends.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolConfig {
+    /// Usable X/Y travel with this head. Default: the build volume's X and Y.
+    #[serde(default)]
+    pub work_area: Option<Area>,
+    /// Sent after `M5` when a job is paused.
+    #[serde(default)]
+    pub pause_gcode: Vec<String>,
+    /// Sent when a paused job resumes, before the last `M3`/`M4` is repeated.
+    #[serde(default)]
+    pub resume_gcode: Vec<String>,
+    /// Sent after `M5` when a job is cancelled.
+    #[serde(default)]
+    pub cancel_gcode: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -205,6 +249,26 @@ pub fn valid_id(s: &str) -> bool {
         && b.len() <= 32
         && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
         && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+impl PrinterConfig {
+    /// Settings for a laser/CNC head; None if this printer does not support the tool (or for fdm).
+    pub fn tool(&self, t: crate::model::Tool) -> Option<&ToolConfig> {
+        match t {
+            crate::model::Tool::Fdm => None,
+            crate::model::Tool::Laser => self.laser.as_ref(),
+            crate::model::Tool::Cnc => self.cnc.as_ref(),
+        }
+    }
+
+    pub fn supports(&self, t: crate::model::Tool) -> bool {
+        t == crate::model::Tool::Fdm || self.tool(t).is_some()
+    }
+
+    /// Usable X/Y area for a laser/CNC head.
+    pub fn work_area(&self, t: crate::model::Tool) -> Area {
+        self.tool(t).and_then(|c| c.work_area).unwrap_or(Area { x: self.build_volume.x, y: self.build_volume.y })
+    }
 }
 
 #[cfg(test)]

@@ -87,6 +87,8 @@ configs:
       build_volume = { x = 320, y = 350, z = 325 }
       nozzles = ["0.4"]
       sliced_for = ["uckslice Snapmaker 2.0 A350"]
+      detect_toolhead = true
+      laser = {}
       [[cameras]]
       id = "ender5-cam"
       name = "Ender 5"

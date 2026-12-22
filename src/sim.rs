@@ -12,6 +12,10 @@ pub struct SimOptions {
     pub resend_every: Option<u64>,
     /// Firmware name reported by M115.
     pub firmware: Option<String>,
+    /// Snapmaker toolhead name answered to M1006 (`3DP`, `10W LASER`, `CNC`); None: M1006 is unknown.
+    pub toolhead: Option<String>,
+    /// Snapmaker enclosure door (Some(open)); None: no enclosure.
+    pub enclosure_open: Option<bool>,
 }
 
 struct Heater {
@@ -46,6 +50,9 @@ async fn run(dev: DuplexStream, opts: SimOptions) -> std::io::Result<()> {
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let mut next_report = tokio::time::Instant::now();
     let mut halted = false;
+    let mut laser_on = false;
+    let mut laser_power = 0.0f64;
+    let mut door_check = false;
     w.write_all(b"start\necho: uckprint simulated Marlin\n").await?;
 
     let temps = |t: &Heater, b: &Heater| {
@@ -117,6 +124,36 @@ async fn run(dev: DuplexStream, opts: SimOptions) -> std::io::Result<()> {
                         bed.target = s.unwrap_or(0.0);
                         if code == "M190" { bed.actual = bed.target.max(20.0); }
                         w.write_all(b"ok\n").await?;
+                    }
+                    "M3" | "M4" => {
+                        if let Some(p) = crate::gcode::word(cmd, 'P') { laser_power = p.clamp(0.0, 100.0); }
+                        if let Some(s) = s { laser_power = (s.clamp(0.0, 255.0) * 100.0 / 255.0).round(); }
+                        laser_on = true;
+                        w.write_all(b"ok\n").await?;
+                    }
+                    "M5" => {
+                        laser_on = false;
+                        w.write_all(b"ok\n").await?;
+                    }
+                    "M1006" if opts.toolhead.is_some() => {
+                        let th = opts.toolhead.clone().unwrap_or_default();
+                        let mut r = format!("echo:Tool Head: {th}\n");
+                        if th.ends_with("LASER") {
+                            r += &format!("Current Status: {}\nCurrent Power: {laser_power}\nFocus Height: 12.00\n", if laser_on { "ON" } else { "OFF" });
+                        }
+                        w.write_all(format!("{r}ok\n").as_bytes()).await?;
+                    }
+                    "M1010" => {
+                        let r = match opts.enclosure_open {
+                            None => "echo:Enclosure is not online.\n".to_string(),
+                            Some(open) => {
+                                if s == Some(1.0) { door_check = true; }
+                                if s == Some(0.0) { door_check = false; }
+                                format!("Enclosure online: On\nEnclosure door checking: {}\nEnclosure door: {}\n",
+                                    if door_check { "On" } else { "Off" }, if open { "Open" } else { "Closed" })
+                            }
+                        };
+                        w.write_all(format!("{r}ok\n").as_bytes()).await?;
                     }
                     "G28" | "G29" => {
                         w.write_all(b"echo:busy: processing\n").await?;

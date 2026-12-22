@@ -130,9 +130,82 @@ pub fn firmware_name(m115: &str) -> String {
     rest[..end].trim().trim_end_matches(['(', ' ']).to_string()
 }
 
+/// Status lines from Snapmaker 2.0 firmware (`M1006` toolhead query, `M1010` enclosure status). Source:
+/// Snapmaker2-Controller `snapmaker/src/gcode/M1005_1007.cpp` and `M1010.cpp`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Snap {
+    /// `Tool Head: 10W LASER`
+    ToolHead(String),
+    /// `Current Status: ON|OFF` (laser output)
+    OutputOn(bool),
+    /// `Focus Height: 12.30`
+    FocusHeight(f64),
+    /// `Enclosure door: Open|Closed`
+    DoorOpen(bool),
+    /// `Enclosure is not online.`
+    NoEnclosure,
+}
+
+pub fn parse_snapmaker(line: &str) -> Option<Snap> {
+    let l = line.trim();
+    let l = l.strip_prefix("echo:").unwrap_or(l).trim();
+    if let Some(v) = l.strip_prefix("Tool Head:") {
+        return Some(Snap::ToolHead(v.trim().to_string()));
+    }
+    if let Some(v) = l.strip_prefix("Current Status:") {
+        return Some(Snap::OutputOn(v.trim().eq_ignore_ascii_case("on")));
+    }
+    if let Some(v) = l.strip_prefix("Focus Height:") {
+        return v.trim().trim_end_matches("mm").trim().parse().ok().map(Snap::FocusHeight);
+    }
+    if let Some(v) = l.strip_prefix("Enclosure door:") {
+        return Some(Snap::DoorOpen(v.trim().eq_ignore_ascii_case("open")));
+    }
+    if l.starts_with("Enclosure is not online") {
+        return Some(Snap::NoEnclosure);
+    }
+    None
+}
+
+/// Interpret an M1006 `Tool Head:` name.
+pub fn toolhead(name: &str) -> crate::model::Toolhead {
+    use crate::model::Tool;
+    let n = name.trim().to_ascii_uppercase();
+    let (tool, laser_w) = if n == "3DP" || n.contains("EXTRUDER") {
+        (Some(Tool::Fdm), None)
+    } else if n == "LASER" {
+        (Some(Tool::Laser), Some(1.6))
+    } else if n.ends_with("LASER") {
+        // "10W LASER", "20W LASER", "40W LASER", "2W RED LASER"
+        (Some(Tool::Laser), n.split('W').next().and_then(|x| x.trim().parse::<f64>().ok()))
+    } else if n.contains("CNC") {
+        (Some(Tool::Cnc), None)
+    } else {
+        (None, None)
+    };
+    crate::model::Toolhead { tool, name: name.trim().to_string(), laser_w, output_on: None, focus_height_mm: None }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapmaker() {
+        assert_eq!(parse_snapmaker("Tool Head: 10W LASER"), Some(Snap::ToolHead("10W LASER".into())));
+        assert_eq!(parse_snapmaker("echo:Current Status: OFF"), Some(Snap::OutputOn(false)));
+        assert_eq!(parse_snapmaker("Focus Height: 12.50"), Some(Snap::FocusHeight(12.5)));
+        assert_eq!(parse_snapmaker("Enclosure door: Open"), Some(Snap::DoorOpen(true)));
+        assert_eq!(parse_snapmaker("Enclosure is not online."), Some(Snap::NoEnclosure));
+        assert_eq!(parse_snapmaker("ok"), None);
+        use crate::model::Tool;
+        assert_eq!(toolhead("LASER").laser_w, Some(1.6));
+        assert_eq!(toolhead("10W LASER").laser_w, Some(10.0));
+        assert_eq!(toolhead("2W RED LASER").laser_w, Some(2.0));
+        assert_eq!(toolhead("3DP").tool, Some(Tool::Fdm));
+        assert_eq!(toolhead("CNC").tool, Some(Tool::Cnc));
+        assert_eq!(toolhead("UNKNOWN").tool, None);
+    }
 
     #[test]
     fn checksums() {

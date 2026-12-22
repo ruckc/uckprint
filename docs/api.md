@@ -105,6 +105,34 @@ rejects (`422 requirements_mismatch`) G-code whose `; printer_model = ` is not i
 `; filament_type` (case-insensitive) disagree with `requirements`, and (`422 out_of_bounds`) G-code whose extrusion
 moves leave the build volume.
 
+### Laser and CNC jobs (Snapmaker A350)
+
+`requirements.tool` is `fdm` (default), `laser` or `cnc`. Laser/CNC jobs carry no nozzle or filament; a laser job
+may give `laser_w` (the module power the G-code was made for: 1.6, 10, 20, 40). Printers without a `laser`/`cnc`
+config section refuse such jobs with `422 unsupported_tool`. `GET /printers/{id}` lists `tools`.
+
+- **Detection:** with `detect_toolhead = true` uckprint sends Snapmaker `M1006` after connecting and after every
+  laser/CNC job, and exposes the reply as `printer.toolhead` (`{"tool": "laser", "name": "10W LASER", "laser_w":
+  10, "output_on": false, "focus_height_mm": 12.0}`). A human declares the tool in readiness
+  (`{"state": "ready", "tool": "laser"}`; nozzle/filament only for fdm). Declaring a tool that contradicts the
+  detected head is a `422`.
+- **Start gate:** `tool_mismatch` when the job's tool or `laser_w` differs from the declared or detected head;
+  `door_open` for laser/CNC jobs while the enclosure door is open.
+- **Upload checks:** a `;tool:` header must equal `requirements.tool`. FDM G-code that contains `M3`/`M4`, and
+  laser/CNC G-code that extrudes, are refused (`422 requirements_mismatch`). For laser/CNC, the extent of moves made
+  while the output is on (`metadata.work_bounds_mm`) must fit the tool's `work_area`. Laser coordinates are
+  relative to the work origin set on the machine, so only the size is checked, not the position.
+- **Safety:** uckprint sends `M5` before the tool's pause G-code and before its cancel G-code. It also sends `M5`
+  first when a laser/CNC job starts and after it ends in any state. On resume it repeats the last `M3`/`M4` the job
+  sent. With `enclosure = true` it polls `M1010` every 5 s (idle, or during a laser/CNC job) and enables the
+  firmware's own door check (`M1010 S1`) when a laser/CNC job starts. It pauses the job if the door is reported
+  open. The firmware sends nothing over serial when the door opens, so detection depends on that poll.
+- **Not covered:** focus height is set on the machine's touchscreen; Snapmaker has no serial command for it. If
+  the serial link drops mid-job, uckprint cannot send `M5`; the firmware's own behaviour then applies.
+
+Firmware facts come from Snapmaker2-Controller (`M1005_1007.cpp`, `M3-M5.cpp`, `M1010.cpp`, `enclosure.cpp`).
+They have not yet been checked on the owner's A350.
+
 ### G-code metadata
 
 uckprint parses the OrcaSlicer header and footer (`; estimated printing time (normal mode)`,
