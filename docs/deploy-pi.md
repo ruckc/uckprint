@@ -8,8 +8,11 @@ Nothing here has been applied to the Pi yet.
 
 ## Image
 
-`ghcr.io/ruckc/uckprint:<commit sha>` (also `:latest`), multi-arch (amd64, arm64), built by `.github/workflows/ci.yml`
-on pushes to `main`. The same image also contains `ustreamer` for the USB camera sidecar.
+`ghcr.io/ruckc/uckprint:<commit sha>` (also `:latest`), public, multi-arch (amd64, arm64). `.github/workflows/ci.yml`
+builds it on the enzarb runner (arm64 is cross-compiled, no emulation) and pushes on commits to `main`. The runtime
+image is distroless (no shell); `uckprint health` is its healthcheck.
+
+The camera sidecar is a separate tiny image built on the Pi itself (Debian's `ustreamer` package), like rprox.
 
 ## Compose services
 
@@ -37,11 +40,17 @@ services:
     networks: [octoprint]
 
   ender5-cam:
-    image: ghcr.io/ruckc/uckprint:latest
+    image: ustreamer:local
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM debian:bookworm-slim
+        RUN apt-get update && apt-get install -y --no-install-recommends ustreamer && rm -rf /var/lib/apt/lists/*
+        ENTRYPOINT ["ustreamer"]
+    pull_policy: build
     container_name: ender5-cam
     restart: unless-stopped
     profiles: [uckprint]
-    entrypoint: ["ustreamer"]
     command: ["--device=/dev/video0", "--format=MJPEG", "--encoder=HW", "--resolution=1280x720",
               "--desired-fps=15", "--host=0.0.0.0", "--port=8080", "--drop-same-frames=30"]
     devices:

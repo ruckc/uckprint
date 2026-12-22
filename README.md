@@ -38,10 +38,13 @@ cargo run -- -c config.sim.toml token create --name dev --scope "printers:read c
 `config.sim.toml` mirrors the real printers with `port = "sim"` and a test-pattern camera, for integrating uckslice
 without hardware (`docker run -p 8080:8080 -v $PWD/config.sim.toml:/etc/uckprint/config.toml ghcr.io/ruckc/uckprint`).
 
+CI runs on the enzarb runner: `docker build --target test .`, then amd64 and arm64 images (cross-compiled),
+pushed to `ghcr.io/ruckc/uckprint` from `main`.
+
 ## Status
 
 Verified: unit tests, end-to-end tests over HTTP against the simulator (upload validation, readiness gate, print to
 completion, pause/resume/cancel, resend recovery with a printer that rejects every 7th line, reprint, idempotency,
-SSE replay, camera snapshot/stream, emergency stop), and the container image on amd64 (healthcheck, sim printers).
-**Not yet verified: any real printer, the real camera, the arm64 image, the Pi deployment.** The cancel G-code
+SSE replay, camera snapshot/stream, emergency stop), and the container image on amd64 (healthcheck, sim printers); the arm64 image cross-compiles.
+**Not yet verified: any real printer, the real camera, running the arm64 image, the Pi deployment.** The cancel G-code
 defaults are generic; review `cancel_gcode`/`pause_gcode` per printer before the first real print.

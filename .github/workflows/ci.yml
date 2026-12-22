@@ -1,4 +1,6 @@
 name: ci
+# Runs on the enzarb runner (amd64). Tests run in the Dockerfile's `test` stage. Images for amd64 and arm64 (the Pi)
+# are cross-compiled without emulation and pushed to ghcr.io from main only, as one multi-arch tag per commit.
 on:
   push:
     branches: ['**']
@@ -7,86 +9,31 @@ on:
 
 permissions:
   contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/ruckc/uckprint
+  DOCKER_BUILDKIT: '1'
 
 jobs:
-  test:
-    runs-on: ubuntu-24.04
+  build:
+    runs-on: enzarb
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
-
-  # Native builds per architecture (the Pi is arm64); images are pushed only from main.
-  image:
-    needs: test
-    strategy:
-      matrix:
-        include:
-          - { arch: amd64, runner: ubuntu-24.04 }
-          - { arch: arm64, runner: ubuntu-24.04-arm }
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        if: github.ref == 'refs/heads/main'
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          pull: true
-          build-args: UPGRADE_EPOCH=${{ github.run_id }}
-          cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
-          outputs: ${{ github.ref == 'refs/heads/main' && 'type=image,name=ghcr.io/ruckc/uckprint,push-by-digest=true,name-canonical=true,push=true' || 'type=cacheonly' }}
-      - name: Export digest
+      - name: Test
+        run: docker build --pull --target test .
+      - name: Build images
+        run: |
+          for arch in amd64 arm64; do
+            docker build --pull --platform linux/$arch -t $IMAGE:${{ github.sha }}-$arch .
+          done
+      - name: Push to ghcr.io
         if: github.ref == 'refs/heads/main'
         run: |
-          mkdir -p /tmp/digests
-          d="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${d#sha256:}"
-      - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/main'
-        with:
-          name: digest-${{ matrix.arch }}
-          path: /tmp/digests/*
-          retention-days: 1
-
-  manifest:
-    if: github.ref == 'refs/heads/main'
-    needs: image
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: /tmp/digests
-          pattern: digest-*
-          merge-multiple: true
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Create multi-arch tags
-        working-directory: /tmp/digests
-        run: |
-          docker buildx imagetools create \
-            -t ghcr.io/ruckc/uckprint:${{ github.sha }} -t ghcr.io/ruckc/uckprint:latest \
-            $(printf 'ghcr.io/ruckc/uckprint@sha256:%s ' *)
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          for arch in amd64 arm64; do docker push $IMAGE:${{ github.sha }}-$arch; done
+          for tag in ${{ github.sha }} latest; do
+            docker manifest rm $IMAGE:$tag 2>/dev/null || true
+            docker manifest create $IMAGE:$tag $IMAGE:${{ github.sha }}-amd64 $IMAGE:${{ github.sha }}-arm64
+            docker manifest push $IMAGE:$tag
+          done
