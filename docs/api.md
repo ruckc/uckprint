@@ -1,6 +1,7 @@
 # uckprint API v1 (proposal)
 
-Status: **draft 2**, revised after uckslice's review on 2026-12-22. The machine-readable spec is [`openapi.yaml`](openapi.yaml);
+Status: **draft 3**, revised after uckslice's review on 2026-12-22, and implemented (see the README for what is
+verified). The machine-readable spec is [`openapi.yaml`](openapi.yaml);
 this page explains the model and the decisions behind it.
 
 ## Decisions (owner, 2026-12-22)
@@ -124,7 +125,6 @@ Headless Orca emits no thumbnails, so a submit may carry an optional `preview` p
 | POST | `/printers/{id}/queue/pause`, `/queue/resume` | `printers:operate` | stop/allow auto-start on this printer |
 | POST | `/printers/{id}/actions` | `printers:control` | `connect`, `disconnect`, `home`, `set_temperature`, `cooldown`, `emergency_stop` |
 | POST | `/printers/{id}/gcode` | `printers:gcode` | send raw lines |
-| GET | `/printers/{id}/temperatures` | `printers:read` | recent temperature history (for charts) |
 | POST | `/jobs` | `jobs:write` | submit G-code + requirements (multipart) |
 | GET | `/jobs` | `printers:read` | filter by `printer`, `state`, `source_system`, `source_ref`, `updated_since`; paged |
 | GET | `/jobs/{id}` | `printers:read` | detail, progress, history |
@@ -184,5 +184,5 @@ notifications (`print_started`, `print_finished`, `needs_reset`, ...) and can be
 
 ## Out of scope for v1
 
-Timelapse, multi-material/AMS, plugins, firmware flashing, print-failure detection. The API leaves room for them
+Temperature history, gzip uploads, timelapse, multi-material/AMS, plugins, firmware flashing, print-failure detection. The API leaves room for them
 (`features` in `/info`).

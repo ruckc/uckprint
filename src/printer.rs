@@ -1,0 +1,899 @@
+//! One actor task per printer: owns the serial connection, streams G-code (ping-pong, numbered lines with
+//! checksums and resends), tracks temperatures and starts queued jobs when the start gate allows.
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
+
+use serde::Serialize;
+use serde_json::json;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    sync::{mpsc, oneshot, watch},
+    time::Instant,
+};
+use tracing::{debug, info, warn};
+
+use crate::{
+    config::PrinterConfig,
+    core::Core,
+    gcode,
+    marlin::{self, Reply},
+    model::{JobState, Progress},
+    queue::{self, Gate},
+    sim,
+};
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct HeaterStatus {
+    pub actual: f64,
+    pub target: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Live {
+    pub connection: &'static str,
+    pub state: &'static str,
+    pub error: Option<String>,
+    pub heaters: BTreeMap<String, HeaterStatus>,
+    pub firmware_name: Option<String>,
+    pub capabilities: BTreeMap<String, bool>,
+    pub current_job: Option<String>,
+    /// Live progress of the running job (fresher than the stored copy).
+    pub progress: Option<Progress>,
+}
+
+impl Live {
+    pub fn gate(&self, queue_paused: bool) -> Gate {
+        Gate {
+            online: self.connection == "connected",
+            busy: self.current_job.is_some() || self.state != "idle",
+            queue_paused,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ActErr {
+    pub status: u16,
+    pub code: &'static str,
+    pub detail: String,
+}
+
+fn conflict(code: &'static str, detail: impl Into<String>) -> ActErr {
+    ActErr { status: 409, code, detail: detail.into() }
+}
+
+pub type Reply_ = oneshot::Sender<Result<(), ActErr>>;
+
+#[derive(Debug)]
+pub enum Control {
+    Home(Vec<char>),
+    SetTemperature { heater: String, target: f64 },
+    Cooldown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum JobAction {
+    Pause,
+    Resume,
+    Cancel,
+}
+
+pub enum Cmd {
+    Kick,
+    Connect,
+    Disconnect(Reply_),
+    Gcode { lines: Vec<String>, while_printing: bool, reply: Reply_ },
+    Control { control: Control, reply: Reply_ },
+    JobAction { job_id: String, action: JobAction, actor: String, reason: Option<String>, reply: Reply_ },
+    EmergencyStop { actor: String },
+    Line(u64, String),
+    Closed(u64, String),
+}
+
+#[derive(Clone)]
+pub struct PrinterHandle {
+    pub tx: mpsc::Sender<Cmd>,
+    pub live: watch::Receiver<Live>,
+}
+
+impl PrinterHandle {
+    pub fn kick(&self) {
+        let _ = self.tx.try_send(Cmd::Kick);
+    }
+
+    pub async fn call(&self, f: impl FnOnce(Reply_) -> Cmd) -> Result<(), ActErr> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.send(f(tx)).await.map_err(|_| ActErr {
+            status: 500,
+            code: "internal",
+            detail: "printer task stopped".into(),
+        })?;
+        rx.await.map_err(|_| ActErr { status: 500, code: "internal", detail: "printer task stopped".into() })?
+    }
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Phase {
+    Booting,
+    Handshake,
+    Ready,
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Kind {
+    Job,
+    Other,
+    Handshake,
+}
+
+struct Conn {
+    w: Box<dyn AsyncWrite + Send + Sync + Unpin>,
+    epoch: u64,
+    phase: Phase,
+    opened: Instant,
+    hs_step: u8,
+    hs_attempts: u32,
+    next_n: u64,
+    history: VecDeque<(u64, String)>,
+    inflight: Option<Kind>,
+    resend_from: Option<u64>,
+    prio: VecDeque<String>,
+    last_rx: Instant,
+    timeouts: u32,
+    autoreport: bool,
+    last_poll: Instant,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum RunPhase {
+    Printing,
+    Pausing,
+    Paused,
+    Cancelling,
+}
+
+struct Running {
+    id: String,
+    lines: tokio::io::Lines<BufReader<tokio::fs::File>>,
+    bytes: u64,
+    total: u64,
+    started: Instant,
+    paused_since: Option<Instant>,
+    paused_total: Duration,
+    phase: RunPhase,
+    eof: bool,
+    layer: Option<u32>,
+    z: Option<f64>,
+    estimate: Option<u64>,
+    last_saved: (Instant, f64),
+    cancel: Option<(String, Option<String>)>,
+}
+
+impl Running {
+    fn elapsed(&self) -> Duration {
+        let paused = self.paused_total + self.paused_since.map(|p| p.elapsed()).unwrap_or_default();
+        self.started.elapsed().saturating_sub(paused)
+    }
+
+    fn progress(&self) -> Progress {
+        let pct = if self.total == 0 { 0.0 } else { (self.bytes as f64 / self.total as f64 * 100.0).min(100.0) };
+        let elapsed = self.elapsed().as_secs();
+        let p = pct / 100.0;
+        let observed = (p > 0.02).then(|| elapsed as f64 * (1.0 - p) / p);
+        let est = self.estimate.map(|e| e as f64 * (1.0 - p));
+        let remaining = match (est, observed) {
+            (Some(e), Some(o)) => Some(e * (1.0 - p) + o * p),
+            (Some(e), None) => Some(e),
+            (None, Some(o)) if p > 0.05 => Some(o),
+            _ => None,
+        };
+        Progress {
+            percent: (pct * 100.0).round() / 100.0,
+            bytes_sent: self.bytes,
+            elapsed_s: elapsed,
+            remaining_s: remaining.map(|r| r.max(0.0).round() as u64),
+            layer: self.layer,
+            z_mm: self.z,
+        }
+    }
+}
+
+pub struct Actor {
+    core: Arc<Core>,
+    cfg: PrinterConfig,
+    tx: mpsc::Sender<Cmd>,
+    rx: mpsc::Receiver<Cmd>,
+    live: Live,
+    live_tx: watch::Sender<Live>,
+    conn: Option<Conn>,
+    epoch: u64,
+    want_connected: bool,
+    next_connect: Instant,
+    job: Option<Running>,
+    last_status_event: Instant,
+    last_kick: Instant,
+}
+
+pub fn spawn(core: Arc<Core>, cfg: PrinterConfig) -> PrinterHandle {
+    let (tx, rx) = mpsc::channel(256);
+    let live = Live {
+        connection: "disconnected",
+        state: "offline",
+        error: None,
+        heaters: BTreeMap::new(),
+        firmware_name: None,
+        capabilities: BTreeMap::new(),
+        current_job: None,
+        progress: None,
+    };
+    let (live_tx, live_rx) = watch::channel(live.clone());
+    let actor = Actor {
+        core,
+        cfg,
+        tx: tx.clone(),
+        rx,
+        live,
+        live_tx,
+        conn: None,
+        epoch: 0,
+        want_connected: true,
+        next_connect: Instant::now(),
+        job: None,
+        last_status_event: Instant::now(),
+        last_kick: Instant::now(),
+    };
+    tokio::spawn(actor.run());
+    PrinterHandle { tx, live: live_rx }
+}
+
+type Io = (Box<dyn AsyncRead + Send + Sync + Unpin>, Box<dyn AsyncWrite + Send + Sync + Unpin>);
+
+impl Actor {
+    async fn run(mut self) {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            if let Err(e) = self.pump().await {
+                self.conn_lost(&format!("write failed: {e}"));
+            }
+            self.publish_live();
+            tokio::select! {
+                cmd = self.rx.recv() => match cmd {
+                    Some(c) => self.handle(c).await,
+                    None => return,
+                },
+                _ = tick.tick() => self.on_tick().await,
+            }
+        }
+    }
+
+    fn publish_live(&mut self) {
+        if *self.live_tx.borrow() != self.live {
+            let old = self.live_tx.borrow().clone();
+            if old.connection != self.live.connection || old.state != self.live.state || old.error != self.live.error {
+                self.core.events.publish(
+                    "printer.state",
+                    Some(&self.cfg.id),
+                    json!({
+                        "from": old.state, "to": self.live.state,
+                        "connection": self.live.connection, "error": self.live.error,
+                    }),
+                );
+            }
+            self.live_tx.send_replace(self.live.clone());
+        }
+    }
+
+    // ---- connection ---------------------------------------------------------------------------
+
+    async fn open(&self) -> std::io::Result<Io> {
+        if self.cfg.port == "sim" {
+            let opts = sim::SimOptions {
+                line_delay: Duration::from_millis(self.cfg.sim_line_delay_ms),
+                resend_every: self.cfg.sim_resend_every,
+                ..Default::default()
+            };
+            let (r, w) = tokio::io::split(sim::spawn(opts));
+            return Ok((Box::new(r), Box::new(w)));
+        }
+        use tokio_serial::SerialPortBuilderExt;
+        let port = tokio_serial::new(&self.cfg.port, self.cfg.baud)
+            .timeout(Duration::from_secs(5))
+            .open_native_async()
+            .map_err(std::io::Error::other)?;
+        let (r, w) = tokio::io::split(port);
+        Ok((Box::new(r), Box::new(w)))
+    }
+
+    async fn connect(&mut self) {
+        self.live.connection = "connecting";
+        self.publish_live();
+        match self.open().await {
+            Ok((r, w)) => {
+                self.epoch += 1;
+                let epoch = self.epoch;
+                let tx = self.tx.clone();
+                let reader = tokio::spawn(async move {
+                    let mut r = BufReader::new(r);
+                    let mut buf = Vec::new();
+                    loop {
+                        buf.clear();
+                        match r.read_until(b'\n', &mut buf).await {
+                            Ok(0) => {
+                                let _ = tx.send(Cmd::Closed(epoch, "port closed".into())).await;
+                                return;
+                            }
+                            Ok(_) => {
+                                let s = String::from_utf8_lossy(&buf).trim().to_string();
+                                if !s.is_empty() && tx.send(Cmd::Line(epoch, s)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Cmd::Closed(epoch, e.to_string())).await;
+                                return;
+                            }
+                        }
+                    }
+                });
+                let now = Instant::now();
+                self.conn = Some(Conn {
+                    w,
+                    epoch,
+                    phase: Phase::Booting,
+                    opened: now,
+                    hs_step: 0,
+                    hs_attempts: 0,
+                    next_n: 1,
+                    history: VecDeque::new(),
+                    inflight: None,
+                    resend_from: None,
+                    prio: VecDeque::new(),
+                    last_rx: now,
+                    timeouts: 0,
+                    autoreport: false,
+                    last_poll: now,
+                    reader,
+                });
+                self.live.error = None;
+                info!(printer = %self.cfg.id, port = %self.cfg.port, "serial port opened");
+            }
+            Err(e) => {
+                self.live.connection = "error";
+                self.live.state = "offline";
+                self.live.error = Some(format!("cannot open {}: {e}", self.cfg.port));
+                self.next_connect = Instant::now() + Duration::from_secs(10);
+                debug!(printer = %self.cfg.id, "open failed: {e}");
+            }
+        }
+    }
+
+    fn conn_lost(&mut self, why: &str) {
+        if self.conn.take().is_none() {
+            return;
+        }
+        warn!(printer = %self.cfg.id, "connection lost: {why}");
+        self.fail_job(&format!("connection to the printer lost: {why}"));
+        self.live.connection = "error";
+        self.live.state = "offline";
+        self.live.error = Some(why.to_string());
+        self.live.heaters.clear();
+        self.next_connect = Instant::now() + Duration::from_secs(10);
+    }
+
+    async fn write_numbered(&mut self, cmd: &str, kind: Kind) -> std::io::Result<()> {
+        let c = self.conn.as_mut().expect("connected");
+        let n = c.next_n;
+        c.next_n += 1;
+        c.history.push_back((n, cmd.to_string()));
+        while c.history.len() > 512 {
+            c.history.pop_front();
+        }
+        let line = marlin::numbered(n, cmd);
+        c.w.write_all(line.as_bytes()).await?;
+        c.w.write_all(b"\n").await?;
+        c.w.flush().await?;
+        c.inflight = Some(kind);
+        Ok(())
+    }
+
+    // ---- sending ------------------------------------------------------------------------------
+
+    async fn pump(&mut self) -> std::io::Result<()> {
+        loop {
+            let Some(c) = self.conn.as_mut() else { return Ok(()) };
+            if c.inflight.is_some() || c.phase == Phase::Booting {
+                return Ok(());
+            }
+            if c.phase == Phase::Handshake {
+                match c.hs_step {
+                    0 => {
+                        // M110 must itself be line 0.
+                        c.next_n = 0;
+                        c.history.clear();
+                        c.resend_from = None;
+                        c.hs_step = 1;
+                        self.write_numbered("M110 N0", Kind::Handshake).await?;
+                    }
+                    2 => {
+                        c.hs_step = 3;
+                        self.write_numbered("M115", Kind::Handshake).await?;
+                    }
+                    _ => {}
+                }
+                return Ok(());
+            }
+            // resend requested by the firmware
+            if let Some(n) = c.resend_from {
+                let line = c.history.iter().find(|(k, _)| *k == n).map(|x| x.1.clone());
+                match line {
+                    Some(cmd) => {
+                        c.resend_from = (n + 1 < c.next_n).then_some(n + 1);
+                        let wire = marlin::numbered(n, &cmd);
+                        c.w.write_all(wire.as_bytes()).await?;
+                        c.w.write_all(b"\n").await?;
+                        c.w.flush().await?;
+                        c.inflight = Some(Kind::Other);
+                        return Ok(());
+                    }
+                    None => {
+                        warn!(printer = %self.cfg.id, "firmware asked to resend line {n}, which is no longer known");
+                        c.resend_from = None;
+                    }
+                }
+            }
+            if let Some(cmd) = c.prio.pop_front() {
+                return self.write_numbered(&cmd, Kind::Other).await;
+            }
+            let Some(j) = self.job.as_mut() else { return Ok(()) };
+            match j.phase {
+                RunPhase::Paused => return Ok(()),
+                RunPhase::Pausing => {
+                    j.phase = RunPhase::Paused;
+                    j.paused_since = Some(Instant::now());
+                    let id = j.id.clone();
+                    let _ = self.core.db.set_progress(&id, &j.progress());
+                    c.prio.extend(self.cfg.pause_gcode.iter().cloned());
+                    self.live.state = "paused";
+                    let _ = self.core.transition(&id, None, JobState::Paused, None, None);
+                    continue;
+                }
+                RunPhase::Cancelling => {
+                    c.prio.extend(self.cfg.cancel_gcode.iter().cloned());
+                    let (by, reason) = j.cancel.clone().unwrap_or(("unknown".into(), None));
+                    self.end_job(JobState::Cancelled, None, Some(&by), reason.as_deref());
+                    continue;
+                }
+                RunPhase::Printing => {
+                    if j.eof {
+                        self.end_job(JobState::Completed, None, None, None);
+                        continue;
+                    }
+                    loop {
+                        match j.lines.next_line().await {
+                            Ok(Some(l)) => {
+                                j.bytes += l.len() as u64 + 1;
+                                let t = l.trim();
+                                if t == ";LAYER_CHANGE" {
+                                    j.layer = Some(j.layer.unwrap_or(0) + 1);
+                                } else if let Some(z) = t.strip_prefix(";Z:") {
+                                    j.z = z.trim().parse().ok();
+                                }
+                                if let Some(cmd) = gcode::command_of(&l) {
+                                    let cmd = cmd.to_string();
+                                    return self.write_numbered(&cmd, Kind::Job).await;
+                                }
+                            }
+                            Ok(None) => {
+                                j.eof = true;
+                                break;
+                            }
+                            Err(e) => {
+                                let msg = format!("reading the G-code file failed: {e}");
+                                self.end_job(JobState::Failed, Some(&msg), None, None);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- receiving ----------------------------------------------------------------------------
+
+    fn on_line(&mut self, line: &str) {
+        let Some(c) = self.conn.as_mut() else { return };
+        c.last_rx = Instant::now();
+        debug!(printer = %self.cfg.id, "<< {line}");
+        match marlin::parse_line(line) {
+            Reply::Ok(temps) => {
+                if let Some(t) = temps {
+                    set_temps(&mut self.live, t);
+                }
+                c.timeouts = 0;
+                if c.inflight.take() == Some(Kind::Handshake) {
+                    if c.hs_step == 1 {
+                        c.hs_step = 2;
+                    } else if c.hs_step == 3 {
+                        c.hs_step = 4;
+                        c.phase = Phase::Ready;
+                        if c.autoreport {
+                            c.prio.push_back("M155 S2".into());
+                        }
+                        c.prio.extend(self.cfg.connect_gcode.iter().cloned());
+                        self.live.connection = "connected";
+                        self.live.state = if self.job.is_some() { "printing" } else { "idle" };
+                        self.live.error = None;
+                        info!(printer = %self.cfg.id, firmware = ?self.live.firmware_name, "printer connected");
+                    }
+                }
+            }
+            Reply::Resend(n) => {
+                debug!(printer = %self.cfg.id, "resend from {n}");
+                c.resend_from = Some(n);
+            }
+            Reply::Busy => {}
+            Reply::Temps(t) => set_temps(&mut self.live, t),
+            Reply::Warning(w) => debug!(printer = %self.cfg.id, "firmware: {w}"),
+            Reply::Fatal(e) => {
+                warn!(printer = %self.cfg.id, "firmware error: {e}");
+                let msg = format!("firmware error: {e}");
+                self.conn_lost(&msg);
+                self.live.state = "error";
+                self.want_connected = false;
+            }
+            Reply::Start => {
+                if c.phase == Phase::Booting {
+                    c.phase = Phase::Handshake;
+                } else {
+                    warn!(printer = %self.cfg.id, "printer reset");
+                    c.phase = Phase::Handshake;
+                    c.hs_step = 0;
+                    c.inflight = None;
+                    c.prio.clear();
+                    self.live.connection = "connecting";
+                    self.live.state = "offline";
+                    self.fail_job("the printer reset during the print");
+                }
+            }
+            Reply::Action(a) => {
+                let a = a.split_whitespace().next().unwrap_or("").to_string();
+                let action = match a.as_str() {
+                    "pause" => Some(JobAction::Pause),
+                    "resume" => Some(JobAction::Resume),
+                    "cancel" => Some(JobAction::Cancel),
+                    _ => None,
+                };
+                if let (Some(action), Some(id)) = (action, self.job.as_ref().map(|j| j.id.clone())) {
+                    info!(printer = %self.cfg.id, "printer requested {a}");
+                    let _ = self.job_action(
+                        &id,
+                        action,
+                        "printer",
+                        Some(&format!("requested by the printer (//action:{a})")),
+                    );
+                }
+            }
+            Reply::Firmware(f) => self.live.firmware_name = Some(marlin::firmware_name(&f)),
+            Reply::Capability(k, v) => {
+                if k == "AUTOREPORT_TEMP" {
+                    c.autoreport = v;
+                }
+                self.live.capabilities.insert(k, v);
+            }
+            Reply::Other => {}
+        }
+    }
+
+    // ---- timers -------------------------------------------------------------------------------
+
+    async fn on_tick(&mut self) {
+        let now = Instant::now();
+        if self.conn.is_none() {
+            if self.want_connected && now >= self.next_connect {
+                self.connect().await;
+            }
+        } else if let Some(c) = self.conn.as_mut() {
+            match c.phase {
+                Phase::Booting if now.duration_since(c.opened) > Duration::from_secs(2) => c.phase = Phase::Handshake,
+                Phase::Handshake if c.inflight.is_some() && now.duration_since(c.last_rx) > Duration::from_secs(5) => {
+                    c.hs_attempts += 1;
+                    c.inflight = None;
+                    c.hs_step = 0;
+                    c.last_rx = now;
+                    if c.hs_attempts >= 4 {
+                        self.conn_lost("no reply from the printer (handshake)");
+                        return;
+                    }
+                }
+                Phase::Ready => {
+                    let timeout = Duration::from_secs(self.cfg.comm_timeout_s);
+                    if c.inflight.is_some() && now.duration_since(c.last_rx) > timeout {
+                        c.timeouts += 1;
+                        warn!(printer = %self.cfg.id, "no reply for {}s, assuming the ok was lost", timeout.as_secs());
+                        c.inflight = None;
+                        c.last_rx = now;
+                        if c.timeouts >= 3 {
+                            self.conn_lost("the printer stopped responding");
+                            return;
+                        }
+                    }
+                    let poll = if self.job.is_some() { 5 } else { 2 };
+                    if !c.autoreport
+                        && now.duration_since(c.last_poll) > Duration::from_secs(poll)
+                        && !c.prio.iter().any(|p| p == "M105")
+                    {
+                        c.last_poll = now;
+                        c.prio.push_back("M105".into());
+                    }
+                }
+                _ => {}
+            }
+        }
+        // progress
+        self.live.progress = self.job.as_ref().map(|j| j.progress());
+        if let Some(j) = self.job.as_mut() {
+            let p = j.progress();
+            if now.duration_since(j.last_saved.0) >= Duration::from_secs(5) && (p.percent - j.last_saved.1).abs() > 0.0
+                || (p.percent - j.last_saved.1) >= 1.0
+            {
+                j.last_saved = (now, p.percent);
+                let _ = self.core.db.set_progress(&j.id, &p);
+                self.core.events.publish("job.progress", Some(&self.cfg.id), json!({"job_id": j.id, "progress": p}));
+            }
+        }
+        let every = if self.job.is_some() { 2 } else { 30 };
+        if now.duration_since(self.last_status_event) >= Duration::from_secs(every) {
+            self.last_status_event = now;
+            self.core.events.publish(
+                "printer.status",
+                Some(&self.cfg.id),
+                json!({
+                    "state": self.live.state, "connection": self.live.connection, "heaters": self.live.heaters,
+                    "current_job": self.live.current_job,
+                    "progress": self.job.as_ref().map(|j| j.progress()),
+                }),
+            );
+        }
+        if now.duration_since(self.last_kick) >= Duration::from_secs(5) {
+            self.try_start().await;
+        }
+    }
+
+    // ---- jobs ---------------------------------------------------------------------------------
+
+    async fn try_start(&mut self) {
+        self.last_kick = Instant::now();
+        let ready = self.conn.as_ref().is_some_and(|c| c.phase == Phase::Ready);
+        if !ready || self.job.is_some() || self.live.state != "idle" {
+            return;
+        }
+        let core = self.core.clone();
+        let pid = self.cfg.id.clone();
+        let Ok(paused) = core.db.queue_paused(&pid) else { return };
+        let Ok(readiness) = core.db.readiness(&pid) else { return };
+        let Ok(pending) = core.db.pending_jobs(&pid) else { return };
+        let gate = self.live.gate(paused);
+        let Some(i) = queue::next_startable(&pending, gate, &readiness) else { return };
+        let job = &pending[i];
+        let path = core.data_path(&job.file_path);
+        let file = match tokio::fs::File::open(&path).await {
+            Ok(f) => f,
+            Err(e) => {
+                let msg = format!("G-code file missing: {e}");
+                let _ = core.db.set_job_end(&job.id, Some(&msg), None, None);
+                let _ =
+                    core.transition(&job.id, Some(&[JobState::Queued]), JobState::Failed, Some("uckprint"), Some(&msg));
+                return;
+            }
+        };
+        match core.transition(&job.id, Some(&[JobState::Queued]), JobState::Starting, Some("uckprint"), None) {
+            Ok(true) => {}
+            _ => return,
+        }
+        let _ = core.needs_reset(&pid, &format!("job {} started", job.id));
+        let _ = core.transition(&job.id, None, JobState::Printing, None, None);
+        info!(printer = %pid, job = %job.id, "print started");
+        self.live.state = "printing";
+        self.live.current_job = Some(job.id.clone());
+        self.job = Some(Running {
+            id: job.id.clone(),
+            lines: BufReader::with_capacity(64 * 1024, file).lines(),
+            bytes: 0,
+            total: job.file.size_bytes,
+            started: Instant::now(),
+            paused_since: None,
+            paused_total: Duration::ZERO,
+            phase: RunPhase::Printing,
+            eof: false,
+            layer: None,
+            z: None,
+            estimate: job.metadata.estimated_time_s,
+            last_saved: (Instant::now(), 0.0),
+            cancel: None,
+        });
+    }
+
+    fn end_job(&mut self, to: JobState, error: Option<&str>, by: Option<&str>, reason: Option<&str>) {
+        let Some(j) = self.job.take() else { return };
+        let mut p = j.progress();
+        if to == JobState::Completed {
+            p.percent = 100.0;
+            p.remaining_s = Some(0);
+        }
+        let core = &self.core;
+        let _ = core.db.set_progress(&j.id, &p);
+        let _ = core.db.set_job_end(&j.id, error, by, reason.or(error));
+        let _ = core.transition(&j.id, None, to, by.or(Some("uckprint")), reason.or(error));
+        let _ = core.needs_reset(&self.cfg.id, &format!("job {} {}", j.id, to.as_str()));
+        info!(printer = %self.cfg.id, job = %j.id, "print {}", to.as_str());
+        self.live.current_job = None;
+        self.live.progress = None;
+        if self.live.connection == "connected" {
+            self.live.state = "idle";
+        }
+    }
+
+    fn fail_job(&mut self, why: &str) {
+        if self.job.is_some() {
+            self.end_job(JobState::Failed, Some(why), None, None);
+        }
+    }
+
+    fn job_action(&mut self, job_id: &str, action: JobAction, actor: &str, reason: Option<&str>) -> Result<(), ActErr> {
+        let Some(j) = self.job.as_mut().filter(|j| j.id == job_id) else {
+            return Err(conflict("conflict", "the job is not running on this printer"));
+        };
+        let core = self.core.clone();
+        match (action, j.phase) {
+            (JobAction::Pause, RunPhase::Printing) => {
+                j.phase = RunPhase::Pausing;
+                self.live.state = "pausing";
+                let _ = core.transition(job_id, None, JobState::Pausing, Some(actor), reason);
+            }
+            (JobAction::Resume, RunPhase::Paused) => {
+                j.phase = RunPhase::Printing;
+                if let Some(p) = j.paused_since.take() {
+                    j.paused_total += p.elapsed();
+                }
+                if let Some(c) = self.conn.as_mut() {
+                    c.prio.extend(self.cfg.resume_gcode.iter().cloned());
+                }
+                self.live.state = "printing";
+                let _ = core.transition(job_id, None, JobState::Printing, Some(actor), reason);
+            }
+            (JobAction::Resume, RunPhase::Pausing) => {
+                j.phase = RunPhase::Printing;
+                self.live.state = "printing";
+                let _ = core.transition(job_id, None, JobState::Printing, Some(actor), reason);
+            }
+            (JobAction::Cancel, RunPhase::Printing | RunPhase::Pausing | RunPhase::Paused) => {
+                j.phase = RunPhase::Cancelling;
+                j.cancel = Some((actor.to_string(), reason.map(String::from)));
+                self.live.state = "cancelling";
+                let _ = core.transition(job_id, None, JobState::Cancelling, Some(actor), reason);
+            }
+            (a, p) => return Err(conflict("conflict", format!("cannot {a:?} while {p:?}").to_lowercase())),
+        }
+        Ok(())
+    }
+
+    // ---- commands -----------------------------------------------------------------------------
+
+    fn require_ready(&self, allow_printing: bool) -> Result<(), ActErr> {
+        if !self.conn.as_ref().is_some_and(|c| c.phase == Phase::Ready) {
+            return Err(conflict("printer_offline", "the printer is not connected"));
+        }
+        if !allow_printing && self.job.is_some() {
+            return Err(conflict("printer_busy", "the printer is printing"));
+        }
+        Ok(())
+    }
+
+    async fn handle(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Line(epoch, line) => {
+                if self.conn.as_ref().is_some_and(|c| c.epoch == epoch) {
+                    self.on_line(&line);
+                }
+            }
+            Cmd::Closed(epoch, why) => {
+                if self.conn.as_ref().is_some_and(|c| c.epoch == epoch) {
+                    self.conn_lost(&why);
+                }
+            }
+            Cmd::Kick => self.try_start().await,
+            Cmd::Connect => {
+                self.want_connected = true;
+                self.next_connect = Instant::now();
+                if self.live.state == "error" && self.conn.is_none() {
+                    self.live.state = "offline";
+                }
+            }
+            Cmd::Disconnect(reply) => {
+                if self.job.is_some() {
+                    let _ = reply.send(Err(conflict("printer_busy", "cancel the running job first")));
+                    return;
+                }
+                self.want_connected = false;
+                self.conn = None;
+                self.live.connection = "disconnected";
+                self.live.state = "offline";
+                self.live.heaters.clear();
+                let _ = reply.send(Ok(()));
+            }
+            Cmd::Gcode { lines, while_printing, reply } => {
+                if lines.iter().any(|l| gcode::command_of(l).is_some_and(|c| c.eq_ignore_ascii_case("M112"))) {
+                    self.emergency_stop("gcode console").await;
+                    let _ = reply.send(Ok(()));
+                    return;
+                }
+                let r = self.require_ready(while_printing).map(|_| {
+                    let c = self.conn.as_mut().unwrap();
+                    c.prio.extend(lines.iter().filter_map(|l| gcode::command_of(l)).map(String::from));
+                });
+                let _ = reply.send(r);
+            }
+            Cmd::Control { control, reply } => {
+                let allow_printing = !matches!(control, Control::Home(_));
+                let r = self.require_ready(allow_printing).map(|_| {
+                    let c = self.conn.as_mut().unwrap();
+                    match control {
+                        Control::Home(axes) => {
+                            let a: String = axes.iter().map(|a| format!(" {}", a.to_ascii_uppercase())).collect();
+                            c.prio.push_back(format!("G28{a}"));
+                        }
+                        Control::SetTemperature { heater, target } => {
+                            let code = if heater == "bed" { "M140" } else { "M104" };
+                            c.prio.push_back(format!("{code} S{target}"));
+                        }
+                        Control::Cooldown => {
+                            c.prio.push_back("M104 S0".into());
+                            c.prio.push_back("M140 S0".into());
+                        }
+                    }
+                });
+                let _ = reply.send(r);
+            }
+            Cmd::JobAction { job_id, action, actor, reason, reply } => {
+                let r = self.job_action(&job_id, action, &actor, reason.as_deref());
+                let _ = reply.send(r);
+            }
+            Cmd::EmergencyStop { actor } => self.emergency_stop(&actor).await,
+        }
+    }
+
+    async fn emergency_stop(&mut self, actor: &str) {
+        warn!(printer = %self.cfg.id, "emergency stop");
+        if let Some(c) = self.conn.as_mut() {
+            let _ = c.w.write_all(b"M112\n").await;
+            let _ = c.w.flush().await;
+        }
+        if self.job.is_some() {
+            self.end_job(JobState::Failed, Some("emergency stop"), Some(actor), Some("emergency stop"));
+        }
+        self.conn = None;
+        self.want_connected = false;
+        self.live.connection = "disconnected";
+        self.live.state = "error";
+        self.live.error = Some("emergency stop: reset or power-cycle the printer, then connect".into());
+        self.live.heaters.clear();
+    }
+}
+
+fn set_temps(live: &mut Live, t: marlin::Temps) {
+    for (k, (actual, target)) in t {
+        live.heaters.insert(k, HeaterStatus { actual, target });
+    }
+}

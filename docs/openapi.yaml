@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: uckprint API
-  version: 1.0.0-draft.2
+  version: 1.0.0-draft.3
   description: |
     Printer host for the owner's 3D printers (OctoPrint replacement). uckslice submits jobs,
     monitors printers and proxies cameras through this API. See docs/api.md for the model.
@@ -174,33 +174,6 @@ paths:
         "202": {description: Queued to the printer}
         "409": {$ref: "#/components/responses/Problem"}
 
-  /printers/{printer_id}/temperatures:
-    parameters: [{$ref: "#/components/parameters/PrinterId"}]
-    get:
-      tags: [printers]
-      summary: Temperature history (1 sample per 2 s, last 30 min)
-      x-scope: printers:read
-      parameters:
-        - name: since
-          in: query
-          schema: {type: string, format: date-time}
-      responses:
-        "200":
-          description: OK
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  samples:
-                    type: array
-                    items:
-                      type: object
-                      properties:
-                        at: {type: string, format: date-time}
-                        heaters:
-                          type: object
-                          additionalProperties: {$ref: "#/components/schemas/Heater"}
 
   /jobs:
     get:
@@ -255,7 +228,7 @@ paths:
                 file:
                   type: string
                   contentMediaType: application/octet-stream
-                  description: "Plain-text .gcode (gzip accepted with Content-Encoding gzip on the part)"
+                  description: Plain-text .gcode
                 preview:
                   type: string
                   contentMediaType: image/png
@@ -563,11 +536,11 @@ components:
       properties:
         id: {type: string, examples: [ender5]}
         name: {type: string, examples: [Creality Ender 5]}
-        model: {type: string}
+        model: {type: [string, "null"]}
         firmware:
           type: object
           properties:
-            name: {type: string, examples: ["Marlin bugfix-2.1.x"]}
+            name: {type: [string, "null"], examples: ["Marlin bugfix-2.1.x"]}
             capabilities: {type: object, additionalProperties: {type: boolean}, description: "From M115 Cap: lines"}
         build_volume:
           type: object
@@ -583,7 +556,6 @@ components:
           type: object
           additionalProperties: {$ref: "#/components/schemas/Heater"}
           description: "Keys: tool0, bed, chamber"
-        position: {type: object, properties: {x: {type: number}, y: {type: number}, z: {type: number}}}
         readiness: {$ref: "#/components/schemas/Readiness"}
         queue:
           type: object

@@ -1,0 +1,29 @@
+# Two simulated printers mirroring the real ones, plus a test camera: for integration testing without hardware.
+# docker run --rm -p 8080:8080 -v $PWD/config.sim.toml:/etc/uckprint/config.toml ghcr.io/ruckc/uckprint
+listen = "0.0.0.0:8080"
+data_dir = "/data"
+
+[[printers]]
+id = "ender5"
+name = "Creality Ender 5 (simulated)"
+port = "sim"
+build_volume = { x = 230, y = 225, z = 300 }
+nozzles = ["0.2", "0.4", "0.6", "0.8"]
+sliced_for = ["uckslice Ender 5 (Microswiss NG DD)"]
+sim_line_delay_ms = 5
+
+[[printers]]
+id = "a350"
+name = "Snapmaker 2.0 A350 (simulated)"
+port = "sim"
+build_volume = { x = 320, y = 350, z = 325 }
+nozzles = ["0.4"]
+sliced_for = ["uckslice Snapmaker 2.0 A350"]
+sim_line_delay_ms = 5
+
+[[cameras]]
+id = "ender5-cam"
+name = "Ender 5 (test pattern)"
+printer = "ender5"
+source = { type = "test" }
+max_fps = 10
