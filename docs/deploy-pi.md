@@ -21,7 +21,8 @@ Add to `/home/ruckc/compose.yaml` (profile `uckprint`):
 ```yaml
 services:
   uckprint:
-    image: ghcr.io/ruckc/uckprint:latest   # pin a sha once deployed
+    # 55b20a3; pin by digest
+    image: ghcr.io/ruckc/uckprint@sha256:3d7307d5c339cd5e514992cb2595a9f508b4cf78bd960f430906084c33286915
     container_name: uckprint
     restart: unless-stopped
     profiles: [uckprint]
@@ -33,7 +34,8 @@ services:
       - c 166:* rmw   # ttyACM* (ender5)
       - c 188:* rmw   # ttyUSB* (a350)
     group_add:
-      - dialout        # serial devices are root:dialout on Raspberry Pi OS
+      - "20"           # dialout's gid on Raspberry Pi OS (check: getent group dialout). Must be numeric: the
+                       # distroless image has no dialout entry in its /etc/group, so a name fails at start.
     configs:
       - source: uckprint
         target: /etc/uckprint/config.toml
@@ -95,7 +97,7 @@ configs:
 ```
 
 Prefer stable `/dev/serial/by-id/...` paths over `ttyACM0`/`ttyUSB0` once known (`ls -l /dev/serial/by-id` on the
-Pi). If `dialout` is not resolvable inside the container, use its numeric gid from `getent group dialout`.
+Pi).
 
 rprox route (before the `/` catch-all; longest prefix wins anyway):
 
@@ -156,14 +158,18 @@ starts. The released/claimed state is stored in uckprint's database and survives
 in the config means "released" until the first claim. While a printer is released, uckprint shows
 `connection: "released"` and queued jobs wait with `blocked_reason: printer_offline`.
 
-First deployment:
+First deployment (only while the Ender 5 is idle: recreating the ender5 OctoPrint container kills a running print,
+because OctoPrint streams the G-code line by line from the container):
 
-1. Deploy uckprint and `ender5-cam` with both printers `start_released = true` (OctoPrint keeps running both).
-   Check `/print/api/v1/health` and `/print/api/v1/cameras/ender5-cam/snapshot`.
-2. When the Ender 5 is idle: `printer-switch.sh ender5 uckprint`. `GET /print/api/v1/printers/ender5` should show
+1. Remove `ENABLE_MJPG_STREAMER`/`CAMERA_V4L2_OPTIONS` from the `ender5` service and recreate it (frees
+   `/dev/video0`). Add the `/print` and `/ender5-cam` rprox routes and recreate rprox.
+2. Deploy uckprint and `ender5-cam` with both printers `start_released = true` (OctoPrint keeps driving both). In
+   OctoPrint (ender5) set the webcam Stream URL to `/ender5-cam/stream` and Snapshot URL to
+   `http://ender5-cam:8080/snapshot`. Check `/print/api/v1/health` and `/print/api/v1/cameras/ender5-cam/snapshot`.
+3. Later, when the owner is ready and the Ender 5 is idle: `printer-switch.sh ender5 uckprint`. `GET /print/api/v1/printers/ender5` should show
    `connected`, the firmware name and temperatures within a few seconds.
-3. Test: declare readiness, queue a small calibration print, pause/resume and cancel once.
-4. Same for the A350.
+4. Test: declare readiness, queue a small calibration print, pause/resume and cancel once.
+5. Same for the A350.
 
 Keep the `ender5`/`a350` OctoPrint services and their rprox routes for as long as switching back should stay possible.
 
