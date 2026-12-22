@@ -23,7 +23,7 @@ Add to `/home/ruckc/compose.yaml` (profile `uckprint`):
 services:
   uckprint:
     # 55b20a3; pin by digest
-    image: ghcr.io/ruckc/uckprint@sha256:3d7307d5c339cd5e514992cb2595a9f508b4cf78bd960f430906084c33286915
+    image: ghcr.io/ruckc/uckprint@sha256:97a341f04f72c412fad5885b7f5585daf38beb223bcf9409352daab3864b430b
     container_name: uckprint
     restart: unless-stopped
     profiles: [uckprint]
@@ -88,6 +88,7 @@ configs:
       nozzles = ["0.4"]
       sliced_for = ["uckslice Snapmaker 2.0 A350"]
       detect_toolhead = true
+      enclosure = true
       laser = {}
       [[cameras]]
       id = "ender5-cam"
