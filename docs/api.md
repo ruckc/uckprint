@@ -123,7 +123,7 @@ Headless Orca emits no thumbnails, so a submit may carry an optional `preview` p
 | GET | `/printers/{id}` | `printers:read` | one printer, live status, current job, queue summary |
 | GET/PUT | `/printers/{id}/readiness` | read / `printers:operate` | bed clear + loaded filament/nozzle |
 | POST | `/printers/{id}/queue/pause`, `/queue/resume` | `printers:operate` | stop/allow auto-start on this printer |
-| POST | `/printers/{id}/actions` | `printers:control` | `connect`, `disconnect`, `home`, `set_temperature`, `cooldown`, `emergency_stop` |
+| POST | `/printers/{id}/actions` | `printers:control` | `connect`, `disconnect`, `home`, `set_temperature`, `cooldown`, `emergency_stop`, `release`/`claim` (hand the port to OctoPrint and back) |
 | POST | `/printers/{id}/gcode` | `printers:gcode` | send raw lines |
 | POST | `/jobs` | `jobs:write` | submit G-code + requirements (multipart) |
 | GET | `/jobs` | `printers:read` | filter by `printer`, `state`, `source_system`, `source_ref`, `updated_since`; paged |

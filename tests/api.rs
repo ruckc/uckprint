@@ -462,3 +462,31 @@ async fn resends_keep_the_stream_intact() {
     assert_eq!(done["progress"]["percent"], 100.0);
     assert_eq!(s.get("/printers/flaky").await["connection"], "connected");
 }
+
+#[tokio::test]
+async fn release_and_claim() {
+    let s = server().await;
+    s.wait_connected("ender5").await;
+    let (st, _) = s.send(reqwest::Method::POST, "/printers/ender5/actions", json!({"action": "release"})).await;
+    assert_eq!(st, 202);
+    let mut conn = Value::Null;
+    for _ in 0..60 {
+        conn = s.get("/printers/ender5").await["connection"].clone();
+        if conn == "released" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(conn, "released");
+    // a job submitted meanwhile waits
+    let (st, job) = s.submit(job_json("ender5"), gcode(MODEL, 5, 50.0), None).await;
+    assert_eq!(st, 201);
+    assert_eq!(job["blocked_reason"], "printer_offline");
+    // connect is ignored while released
+    s.send(reqwest::Method::POST, "/printers/ender5/actions", json!({"action": "connect"})).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(s.get("/printers/ender5").await["connection"], "released");
+    let (st, _) = s.send(reqwest::Method::POST, "/printers/ender5/actions", json!({"action": "claim"})).await;
+    assert_eq!(st, 202);
+    s.wait_connected("ender5").await;
+}

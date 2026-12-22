@@ -394,6 +394,9 @@ enum PrinterActionBody {
     },
     Cooldown,
     EmergencyStop,
+    /// Close the port and leave the printer to another host (OctoPrint) until `claim`. Persists across restarts.
+    Release,
+    Claim,
 }
 
 async fn printer_action(
@@ -436,6 +439,12 @@ async fn printer_action(
             h.call(|reply| Cmd::Control { control: Control::SetTemperature { heater, target }, reply }).await?
         }
         PrinterActionBody::Cooldown => h.call(|reply| Cmd::Control { control: Control::Cooldown, reply }).await?,
+        b @ (PrinterActionBody::Release | PrinterActionBody::Claim) => {
+            let release = matches!(b, PrinterActionBody::Release);
+            st.core
+                .set_released(&id, release, &p.who())
+                .map_err(|e| ApiError::new(409, "printer_busy", e.to_string()))?;
+        }
     }
     Ok(StatusCode::ACCEPTED)
 }

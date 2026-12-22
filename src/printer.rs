@@ -222,6 +222,7 @@ pub struct Actor {
     job: Option<Running>,
     last_status_event: Instant,
     last_kick: Instant,
+    last_owner_check: Option<Instant>,
 }
 
 pub fn spawn(core: Arc<Core>, cfg: PrinterConfig) -> PrinterHandle {
@@ -251,6 +252,7 @@ pub fn spawn(core: Arc<Core>, cfg: PrinterConfig) -> PrinterHandle {
         job: None,
         last_status_event: Instant::now(),
         last_kick: Instant::now(),
+        last_owner_check: None,
     };
     tokio::spawn(actor.run());
     PrinterHandle { tx, live: live_rx }
@@ -598,8 +600,38 @@ impl Actor {
 
     // ---- timers -------------------------------------------------------------------------------
 
+    /// Follow the persisted released/claimed state (set by the CLI or API).
+    fn check_owner(&mut self, now: Instant) {
+        if self.last_owner_check.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
+            return;
+        }
+        self.last_owner_check = Some(now);
+        let released = self.core.is_released(&self.cfg.id);
+        if released && self.live.connection != "released" {
+            if self.job.is_some() {
+                warn!(printer = %self.cfg.id, "release requested while printing; keeping the port until the job ends");
+                return;
+            }
+            info!(printer = %self.cfg.id, "released: closing the serial port");
+            self.conn = None;
+            self.live.connection = "released";
+            self.live.state = "offline";
+            self.live.error = None;
+            self.live.heaters.clear();
+        } else if !released && self.live.connection == "released" {
+            info!(printer = %self.cfg.id, "claimed: connecting");
+            self.live.connection = "disconnected";
+            self.want_connected = true;
+            self.next_connect = now;
+        }
+    }
+
     async fn on_tick(&mut self) {
         let now = Instant::now();
+        self.check_owner(now);
+        if self.live.connection == "released" {
+            return;
+        }
         if self.conn.is_none() {
             if self.want_connected && now >= self.next_connect {
                 self.connect().await;
@@ -815,6 +847,9 @@ impl Actor {
             }
             Cmd::Kick => self.try_start().await,
             Cmd::Connect => {
+                if self.live.connection == "released" {
+                    return;
+                }
                 self.want_connected = true;
                 self.next_connect = Instant::now();
                 if self.live.state == "error" && self.conn.is_none() {

@@ -51,6 +51,21 @@ impl Core {
         Ok(true)
     }
 
+    pub fn is_released(&self, printer: &str) -> bool {
+        let start = self.cfg.printer(printer).is_some_and(|p| p.start_released);
+        self.db.released(printer).ok().flatten().unwrap_or(start)
+    }
+
+    /// Hand the printer to another host (`release=true`) or take it back. Refused while a job runs on it.
+    pub fn set_released(&self, printer: &str, release: bool, by: &str) -> anyhow::Result<()> {
+        if release && self.db.running_jobs()?.iter().any(|j| j.printer == printer) {
+            anyhow::bail!("a print is running on {printer}; cancel it or wait for it to finish");
+        }
+        self.db.set_released(printer, release, by)?;
+        self.events.publish("printer.owner", Some(printer), json!({"released": release, "by": by}));
+        Ok(())
+    }
+
     /// Mark the bed as no longer clear (a print started or ended). Keeps the declared filament and nozzle.
     pub fn needs_reset(&self, printer: &str, reason: &str) -> anyhow::Result<()> {
         let mut r = self.db.readiness(printer)?;

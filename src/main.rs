@@ -22,6 +22,11 @@ enum Command {
         #[command(subcommand)]
         cmd: TokenCmd,
     },
+    /// Hand printers to another host (OctoPrint) and back, without restarting the server.
+    Printer {
+        #[command(subcommand)]
+        cmd: PrinterCmd,
+    },
     /// Check the configuration file and exit.
     CheckConfig,
     /// Exit 0 if the local server answers /healthz (container healthcheck).
@@ -29,6 +34,16 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:8080")]
         addr: String,
     },
+}
+
+#[derive(Subcommand)]
+enum PrinterCmd {
+    /// Close the serial port and leave it closed (persists across restarts). Refused while printing.
+    Release { id: String },
+    /// Take the printer back: the server reconnects within a few seconds.
+    Claim { id: String },
+    /// Show who owns each printer's port.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -74,6 +89,33 @@ async fn main() -> anyhow::Result<()> {
         Command::Health { .. } => unreachable!(),
         Command::CheckConfig => {
             println!("ok: {} printer(s), {} camera(s)", cfg.printers.len(), cfg.cameras.len());
+        }
+        Command::Printer { cmd } => {
+            let db = uckprint::db::Db::open(&cfg.data_dir.join("uckprint.db"))?;
+            let core = uckprint::core::Core::new(cfg.clone(), db);
+            let check = |id: &str| -> anyhow::Result<()> {
+                anyhow::ensure!(cfg.printer(id).is_some(), "unknown or disabled printer {id:?}");
+                Ok(())
+            };
+            match cmd {
+                PrinterCmd::Release { id } => {
+                    check(&id)?;
+                    core.set_released(&id, true, "cli")?;
+                    eprintln!("{id} released; the server closes the port within a second or two");
+                }
+                PrinterCmd::Claim { id } => {
+                    check(&id)?;
+                    core.set_released(&id, false, "cli")?;
+                    eprintln!("{id} claimed; the server reconnects within a few seconds");
+                }
+                PrinterCmd::Status => {
+                    for p in &cfg.printers {
+                        let owner =
+                            if core.is_released(&p.id) { "released (OctoPrint may use it)" } else { "uckprint" };
+                        println!("{}\t{}\t{owner}", p.id, p.port);
+                    }
+                }
+            }
         }
         Command::Token { cmd } => {
             std::fs::create_dir_all(&cfg.data_dir)?;

@@ -549,7 +549,10 @@ components:
             y: {type: number}
             z: {type: number}
         nozzles: {type: array, items: {type: string}, description: Nozzle sizes this printer accepts}
-        connection: {type: string, enum: [disconnected, connecting, connected, error]}
+        connection:
+          type: string
+          enum: [disconnected, connecting, connected, error, released]
+          description: "released: the serial port is handed to another host (OctoPrint) until claimed"
         state: {type: string, enum: [offline, idle, starting, printing, pausing, paused, cancelling, error]}
         error: {type: [string, "null"]}
         heaters:
@@ -696,6 +699,13 @@ components:
         - type: object
           required: [action]
           properties: {action: {const: emergency_stop}}
+        - type: object
+          required: [action]
+          description: Close the port and leave it to OctoPrint until claim (persists; refused while printing)
+          properties: {action: {const: release}}
+        - type: object
+          required: [action]
+          properties: {action: {const: claim}}
       discriminator: {propertyName: action}
 
     Camera:
@@ -714,7 +724,7 @@ components:
 
     EventType:
       type: string
-      enum: [printer.state, printer.status, printer.readiness, job.created, job.state, job.progress,
+      enum: [printer.state, printer.status, printer.readiness, printer.owner, job.created, job.state, job.progress,
              queue.changed, resync]
 
     Event:

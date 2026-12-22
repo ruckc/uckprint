@@ -69,7 +69,7 @@ configs:
       data_dir = "/data"
       [[printers]]
       id = "ender5"
-      enabled = false   # true once the ender5 OctoPrint container is stopped
+      start_released = true   # OctoPrint keeps it until claimed (deploy/pi/printer-switch.sh)
       name = "Creality Ender 5"
       model = "Creality Ender 5, Microswiss NG direct drive, SKR Mini E3 v3 + CR Touch (Marlin 2)"
       port = "/dev/ttyACM0"
@@ -78,7 +78,7 @@ configs:
       sliced_for = ["uckslice Ender 5 (Microswiss NG DD)"]
       [[printers]]
       id = "a350"
-      enabled = false   # true once the a350 OctoPrint container is stopped
+      start_released = true
       name = "Snapmaker 2.0 A350"
       port = "/dev/ttyUSB0"
       build_volume = { x = 320, y = 350, z = 325 }
@@ -121,26 +121,51 @@ docker exec uckprint uckprint token create --name uckslice \
 It prints the token once; it goes into enzarb Secret `uckslice-secrets` (key name to be agreed with uckslice).
 `uckprint token list` / `uckprint token revoke uckslice` manage it.
 
-## Cutover, one printer at a time
+## Camera
 
-uckprint opens its serial ports exclusively (`TIOCEXCL` + `flock`), but OctoPrint (pyserial) does not lock, so
-uckprint **could open a port OctoPrint is using**. Never enable a printer in uckprint while its OctoPrint container
-runs. Printers start with `enabled = false`; a disabled printer's port is never opened.
+`ender5-cam` (ustreamer) owns `/dev/video0` permanently, whichever host drives the printer. Remove
+`ENABLE_MJPG_STREAMER`/`CAMERA_V4L2_OPTIONS` from the `ender5` OctoPrint service, add an rprox route for the stream,
+and point OctoPrint's webcam settings at it (Stream URL `/ender5-cam/stream`, Snapshot URL
+`http://ender5-cam:8080/snapshot`):
 
-1. Start uckprint and the camera with both printers disabled
-   (`docker compose --profile uckprint up -d uckprint ender5-cam`). Check `/print/api/v1/health` and the camera
-   snapshot (`ender5-cam` takes `/dev/video0`, so first remove `ENABLE_MJPG_STREAMER` from the ender5 OctoPrint
-   service, or stop it).
-2. When the Ender 5 is idle: `docker compose stop ender5`, set `enabled = true` for ender5, and
-   `docker compose up -d uckprint`. `GET /print/api/v1/printers/ender5` should show `connected`, the firmware name
-   and temperatures within a few seconds.
-3. Test: declare readiness, queue a small calibration print from uckslice (or `curl`), watch it, pause/resume and
-   cancel once.
-4. Repeat for the A350 (`docker compose stop a350`, enable, recreate).
-5. When both are proven, remove the `ender5`/`a350` services and their rprox routes.
+```toml
+[[routes]]
+name = "ender5-cam"
+path = "/ender5-cam"
+strip_prefix = true
+upstream = "http://ender5-cam:8080"
+```
 
-**Rollback**: `docker compose stop uckprint` (any running print fails), set the printer back to `enabled = false`,
-then `docker compose start ender5` (or `a350`).
+## Switching printers between uckprint and OctoPrint
+
+Both stay installed; each printer is driven by exactly one of them at a time, switched at runtime without restarting
+either service (a print on the other printer is unaffected):
+
+```sh
+deploy/pi/printer-switch.sh ender5 uckprint    # stop the ender5 OctoPrint container, uckprint claims the port
+deploy/pi/printer-switch.sh ender5 octoprint   # uckprint releases the port (refused while printing), OctoPrint starts
+deploy/pi/printer-switch.sh ender5 status
+```
+
+The same switch is available remotely as `POST /print/api/v1/printers/{id}/actions` with `{"action":"release"}` /
+`{"action":"claim"}` (scope `printers:control`); starting/stopping the OctoPrint container still happens on the Pi.
+
+Why the order matters: uckprint opens ports exclusively (`TIOCEXCL` + `flock`), but OctoPrint (pyserial) does not
+lock, so **OctoPrint must be stopped before uckprint claims a port**, and uckprint must release it before OctoPrint
+starts. The released/claimed state is stored in uckprint's database and survives restarts; `start_released = true`
+in the config means "released" until the first claim. While a printer is released, uckprint shows
+`connection: "released"` and queued jobs wait with `blocked_reason: printer_offline`.
+
+First deployment:
+
+1. Deploy uckprint and `ender5-cam` with both printers `start_released = true` (OctoPrint keeps running both).
+   Check `/print/api/v1/health` and `/print/api/v1/cameras/ender5-cam/snapshot`.
+2. When the Ender 5 is idle: `printer-switch.sh ender5 uckprint`. `GET /print/api/v1/printers/ender5` should show
+   `connected`, the firmware name and temperatures within a few seconds.
+3. Test: declare readiness, queue a small calibration print, pause/resume and cancel once.
+4. Same for the A350.
+
+Keep the `ender5`/`a350` OctoPrint services and their rprox routes for as long as switching back should stay possible.
 
 ## Data
 

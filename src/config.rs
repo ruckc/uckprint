@@ -37,6 +37,10 @@ pub struct PrinterConfig {
     /// A disabled printer is ignored entirely (its port is never opened). Used during cutover from OctoPrint.
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Start released (port closed, left to OctoPrint) until `uckprint printer claim <id>`. Only applies while no
+    /// claim/release has been recorded in the database.
+    #[serde(default)]
+    pub start_released: bool,
     pub name: String,
     #[serde(default)]
     pub model: Option<String>,

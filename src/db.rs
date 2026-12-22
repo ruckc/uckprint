@@ -72,6 +72,12 @@ CREATE TABLE IF NOT EXISTS readiness (
   confirmed_at TEXT,
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS printer_owner (
+  printer TEXT PRIMARY KEY,
+  released INTEGER NOT NULL,
+  changed_by TEXT,
+  changed_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS printer_settings (
   printer TEXT PRIMARY KEY,
   queue_paused INTEGER NOT NULL DEFAULT 0
@@ -478,6 +484,25 @@ impl Db {
              filament=excluded.filament, nozzle=excluded.nozzle, reason=excluded.reason, \
              confirmed_by=excluded.confirmed_by, confirmed_at=excluded.confirmed_at, updated_at=excluded.updated_at",
             params![printer, r.state, r.filament, r.nozzle, r.reason, r.confirmed_by, r.confirmed_at, r.updated_at],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the printer was released to another host (e.g. OctoPrint); None if never set.
+    pub fn released(&self, printer: &str) -> Result<Option<bool>> {
+        Ok(self
+            .c()
+            .query_row("SELECT released FROM printer_owner WHERE printer=?", [printer], |r| r.get::<_, i64>(0))
+            .optional()?
+            .map(|v| v != 0))
+    }
+
+    pub fn set_released(&self, printer: &str, released: bool, by: &str) -> Result<()> {
+        self.c().execute(
+            "INSERT INTO printer_owner(printer, released, changed_by, changed_at) VALUES(?,?,?,?) \
+             ON CONFLICT(printer) DO UPDATE SET released=excluded.released, changed_by=excluded.changed_by, \
+             changed_at=excluded.changed_at",
+            params![printer, released as i64, by, crate::now()],
         )?;
         Ok(())
     }
