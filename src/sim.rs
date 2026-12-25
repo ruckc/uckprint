@@ -111,6 +111,9 @@ async fn run(dev: DuplexStream, opts: SimOptions) -> std::io::Result<()> {
                         let fw = opts.firmware.clone().unwrap_or_else(|| "Marlin uckprint-sim".into());
                         w.write_all(format!("FIRMWARE_NAME:{fw} SOURCE_CODE_URL:github.com/ruckc/uckprint PROTOCOL_VERSION:1.0 MACHINE_TYPE:Simulated EXTRUDER_COUNT:1\nCap:AUTOREPORT_TEMP:1\nCap:EMERGENCY_PARSER:1\nok\n").as_bytes()).await?;
                     }
+                    "M503" => {
+                        w.write_all(b"echo:; Steps per unit:\necho:  M92 X80.00 Y80.00 Z400.00 E93.00\necho:; Z-Probe Offset (mm):\necho:  M851 X-44.00 Y-6.00 Z-1.85\nok\n").await?;
+                    }
                     "M155" => {
                         autoreport = s.filter(|s| *s > 0.0).map(Duration::from_secs_f64);
                         w.write_all(b"ok\n").await?;

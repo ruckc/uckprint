@@ -381,6 +381,10 @@ impl KActor {
             debug!(printer = %self.cfg.id, "unparseable message from klippy: {text}");
             return;
         };
+        if let Some(line) = v.get("params").and_then(|p| p.get("response")).and_then(Value::as_str) {
+            self.core.events.publish("printer.console", Some(&self.cfg.id), json!({ "line": line }));
+            return;
+        }
         if let Some(st) = v.get("params").and_then(|p| p.get("status")) {
             self.status.merge(st);
             self.after_status().await;
@@ -421,6 +425,8 @@ impl KActor {
                     self.status.merge(st);
                 }
                 info!(printer = %self.cfg.id, firmware = ?self.live.firmware_name, "klipper ready");
+                let params = json!({"response_template": {"uckprint": "output"}});
+                self.request("gcode/subscribe_output", params, Pending::Console).await;
                 self.after_status().await;
             }
             Pending::Start(job_id) => match err {

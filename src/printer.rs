@@ -585,7 +585,10 @@ impl Actor {
             }
             Reply::Busy => {}
             Reply::Temps(t) => set_temps(&mut self.live, t),
-            Reply::Warning(w) => debug!(printer = %self.cfg.id, "firmware: {w}"),
+            Reply::Warning(w) => {
+                debug!(printer = %self.cfg.id, "firmware: {w}");
+                self.console(line);
+            }
             Reply::Fatal(e) => {
                 warn!(printer = %self.cfg.id, "firmware error: {e}");
                 let msg = format!("firmware error: {e}");
@@ -632,8 +635,13 @@ impl Actor {
                 }
                 self.live.capabilities.insert(k, v);
             }
-            Reply::Other => {}
+            Reply::Other => self.console(line),
         }
+    }
+
+    /// Printer output that is not protocol traffic (e.g. M503 settings, echo: messages), for the console.
+    fn console(&self, line: &str) {
+        self.core.events.publish("printer.console", Some(&self.cfg.id), json!({ "line": line }));
     }
 
     fn on_snapmaker(&mut self, s: marlin::Snap) {

@@ -34,6 +34,9 @@ struct State {
     bed: (f64, f64),
     z: f64,
     subscribed: bool,
+    /// Console output waiting to be sent (gcode/subscribe_output).
+    out: Vec<String>,
+    output: bool,
 }
 
 impl State {
@@ -123,6 +126,7 @@ impl State {
                 self.print_state = "cancelled";
             }
             "M112" => self.shutdown("Shutdown due to M112 command"),
+            "M118" => self.out.push(format!("// {}", line.split_once(' ').map(|x| x.1).unwrap_or(""))),
             _ => self.set_heater(line),
         }
         Ok(())
@@ -185,6 +189,8 @@ async fn run(dev: DuplexStream, opts: SimOptions) -> std::io::Result<()> {
         bed: (20.0, 0.0),
         z: 0.0,
         subscribed: false,
+        out: Vec::new(),
+        output: false,
     };
     let started = tokio::time::Instant::now();
     let mut restart_at: Option<tokio::time::Instant> = None;
@@ -221,6 +227,10 @@ async fn run(dev: DuplexStream, opts: SimOptions) -> std::io::Result<()> {
                             Err(m) => json!({"id": id, "error": {"error": "WebRequestError", "message": m}}),
                         }
                     }
+                    "gcode/subscribe_output" => {
+                        st.output = true;
+                        json!({"id": id, "result": {}})
+                    }
                     "emergency_stop" => {
                         st.shutdown("Shutdown due to webhooks request");
                         json!({"id": id, "result": {}})
@@ -236,6 +246,11 @@ async fn run(dev: DuplexStream, opts: SimOptions) -> std::io::Result<()> {
                     m => json!({"id": id, "error": {"error": "WebRequestError", "message": format!("Invalid path {m}")}}),
                 };
                 if !id.is_null() { send(&mut w, reply).await?; }
+                for line in std::mem::take(&mut st.out) {
+                    if st.output {
+                        send(&mut w, json!({"params": {"response": line}, "uckprint": "output"})).await?;
+                    }
+                }
             }
             _ = line_tick.tick() => {
                 if st.webhooks == "startup" && restart_at.is_none() && started.elapsed() > Duration::from_millis(300) {

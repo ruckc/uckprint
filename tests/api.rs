@@ -768,3 +768,25 @@ async fn klipper_driver() {
     }
     assert_eq!(s.get("/printers/k5").await["state"], "idle");
 }
+
+#[tokio::test]
+async fn console_output_events() {
+    let s = server().await;
+    s.wait_connected("ender5").await;
+    s.wait_connected("k5").await;
+    let r = s.c().get(s.url("/events?types=printer.console")).bearer_auth(&s.admin).send().await.unwrap();
+    let mut ev = r.bytes_stream();
+    for (printer, line) in [("ender5", "M503"), ("k5", "M118 hello from klipper")] {
+        let (st, e) =
+            s.send(reqwest::Method::POST, &format!("/printers/{printer}/gcode"), json!({"lines": [line]})).await;
+        assert_eq!(st, 202, "{e}");
+    }
+    let mut text = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(text.contains("M851 X-44.00") && text.contains("// hello from klipper")) {
+        let chunk = tokio::time::timeout_at(deadline, ev.next()).await.expect("console events").unwrap().unwrap();
+        text += &String::from_utf8_lossy(&chunk);
+    }
+    assert!(text.contains("\"printer\":\"ender5\""));
+    assert!(text.contains("\"printer\":\"k5\""));
+}
