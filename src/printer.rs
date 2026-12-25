@@ -483,6 +483,7 @@ impl Actor {
                     j.paused_since = Some(Instant::now());
                     let id = j.id.clone();
                     let _ = self.core.db.set_progress(&id, &j.progress());
+                    self.live.progress = Some(j.progress());
                     if j.tool.uses_spindle() {
                         c.prio.push_back("M5".into());
                         c.prio.extend(self.cfg.tool(j.tool).map(|t| t.pause_gcode.clone()).unwrap_or_default());

@@ -57,6 +57,8 @@ pub fn router(st: AppState) -> Router {
         .route("/cameras", get(list_cameras))
         .route("/cameras/{id}/snapshot", get(camera_snapshot))
         .route("/cameras/{id}/stream", get(camera_stream))
+        .route("/firmware", get(list_firmware))
+        .route("/firmware/{name}/{file}", get(firmware_file))
         .route("/events", get(events));
     Router::new()
         .nest("/api/v1", v1)
@@ -1093,6 +1095,52 @@ async fn job_gcode(State(st): State<AppState>, p: Principal, Path(id): Path<Stri
         body,
     )
         .into_response())
+}
+
+// ---- firmware -----------------------------------------------------------------------------------
+// Unauthenticated: open-source builds anyone may have, served so the owner can download them from a browser.
+
+fn firmware_info(st: &AppState, name: &str) -> Option<Value> {
+    if !crate::config::valid_firmware_name(name) {
+        return None;
+    }
+    let text = std::fs::read_to_string(st.core.cfg.firmware_dir.join(name).join("info.json")).ok()?;
+    let mut v: Value = serde_json::from_str(&text).ok()?;
+    v["download_url"] = json!(format!("/api/v1/firmware/{name}/firmware.bin"));
+    v["config_url"] = json!(format!("/api/v1/firmware/{name}/firmware.config"));
+    Some(v)
+}
+
+async fn list_firmware(State(st): State<AppState>) -> R<Json<Value>> {
+    let mut names: Vec<String> = std::fs::read_dir(&st.core.cfg.firmware_dir)
+        .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
+        .unwrap_or_default();
+    names.sort();
+    let list: Vec<Value> = names.iter().filter_map(|n| firmware_info(&st, n)).collect();
+    Ok(Json(json!({ "firmware": list })))
+}
+
+async fn firmware_file(State(st): State<AppState>, Path((name, file)): Path<(String, String)>) -> R<Response> {
+    let ct = match file.as_str() {
+        "firmware.bin" => "application/octet-stream",
+        "firmware.config" => "text/plain; charset=utf-8",
+        _ => return Err(ApiError::not_found("file")),
+    };
+    let info = firmware_info(&st, &name).ok_or_else(|| ApiError::not_found("firmware"))?;
+    let data = tokio::fs::read(st.core.cfg.firmware_dir.join(&name).join(&file))
+        .await
+        .map_err(|_| ApiError::not_found("firmware"))?;
+    let mut r = (StatusCode::OK, data).into_response();
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+    // The SD card file must be named firmware.bin.
+    h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_str(&format!("attachment; filename=\"{file}\"")).unwrap());
+    if let Some(sha) = info["sha256"].as_str().filter(|_| file == "firmware.bin")
+        && let Ok(v) = HeaderValue::from_str(sha)
+    {
+        h.insert("x-sha256", v);
+    }
+    Ok(r)
 }
 
 async fn job_thumbnail(State(st): State<AppState>, p: Principal, Path(id): Path<String>) -> R<Response> {

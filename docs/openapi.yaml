@@ -34,6 +34,48 @@ paths:
                 properties:
                   status: {type: string, enum: [ok]}
 
+  /firmware:
+    get:
+      tags: [server]
+      security: []
+      summary: Prebuilt Klipper MCU firmware shipped in the image (no token needed)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  firmware:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: {type: string, examples: [ender5-skr-mini-e3-v3]}
+                        description: {type: string}
+                        klipper_version: {type: string, examples: [v0.14.0]}
+                        sha256: {type: string}
+                        size_bytes: {type: integer}
+                        download_url: {type: string, examples: [/api/v1/firmware/ender5-skr-mini-e3-v3/firmware.bin]}
+                        config_url: {type: string}
+
+  /firmware/{name}/{file}:
+    get:
+      tags: [server]
+      security: []
+      summary: Download firmware.bin (copy to the board's SD card under that name) or its build config
+      parameters:
+        - {name: name, in: path, required: true, schema: {type: string}}
+        - {name: file, in: path, required: true, schema: {type: string, enum: [firmware.bin, firmware.config]}}
+      responses:
+        "200":
+          description: The file, as an attachment; firmware.bin also carries an X-Sha256 header
+          content:
+            application/octet-stream: {}
+        "404":
+          description: Unknown build or file
+
   /info:
     get:
       tags: [server]

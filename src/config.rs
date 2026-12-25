@@ -17,6 +17,9 @@ pub struct Config {
     /// Number of events kept for `Last-Event-ID` replay.
     #[serde(default = "default_event_buffer")]
     pub event_buffer: usize,
+    /// Prebuilt Klipper MCU firmware served at `/api/v1/firmware` (one subdirectory per build).
+    #[serde(default = "default_firmware_dir")]
+    pub firmware_dir: PathBuf,
     #[serde(default)]
     pub printers: Vec<PrinterConfig>,
     #[serde(default)]
@@ -172,6 +175,9 @@ fn default_max_upload_mb() -> u64 {
 fn default_event_buffer() -> usize {
     10_000
 }
+fn default_firmware_dir() -> PathBuf {
+    "/usr/share/uckprint/firmware".into()
+}
 fn default_baud() -> u32 {
     115_200
 }
@@ -241,6 +247,11 @@ impl Config {
     pub fn printer(&self, id: &str) -> Option<&PrinterConfig> {
         self.printers.iter().find(|p| p.id == id)
     }
+}
+
+/// Firmware build names: lowercase letters, digits and dashes (no path separators).
+pub fn valid_firmware_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
 pub fn valid_id(s: &str) -> bool {

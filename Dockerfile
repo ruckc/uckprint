@@ -1,3 +1,30 @@
+# Klipper MCU firmware, one build per deploy/klipper/firmware/<name>.config, served at /api/v1/firmware. The Klipper
+# version must match the klippy host. `docker buildx build --target firmware-out --output type=local,dest=out .`
+# writes the files locally.
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS firmware
+ARG KLIPPER_REF=v0.14.0
+ARG KLIPPER_COMMIT=c9559fa04ec6b11fb1a9a1610903546319fcf310
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git ca-certificates make cpp python3 gcc-arm-none-eabi libnewlib-arm-none-eabi binutils-arm-none-eabi \
+    && rm -rf /var/lib/apt/lists/*
+RUN git clone --depth 1 --branch "$KLIPPER_REF" https://github.com/Klipper3d/klipper.git /klipper \
+    && test "$(git -C /klipper rev-parse HEAD)" = "$KLIPPER_COMMIT"
+COPY deploy/klipper/firmware /firmware-configs
+RUN set -e; cd /klipper; version="$(git describe --tags --always)"; \
+    for cfg in /firmware-configs/*.config; do \
+      name="$(basename "$cfg" .config)"; out="/firmware/$name"; mkdir -p "$out"; \
+      make clean >/dev/null; cp "$cfg" .config; make olddefconfig >/dev/null; make -j"$(nproc)" >/dev/null; \
+      cp out/klipper.bin "$out/firmware.bin"; cp .config "$out/firmware.config"; \
+      sha="$(sha256sum "$out/firmware.bin" | cut -d" " -f1)"; size="$(stat -c %s "$out/firmware.bin")"; \
+      desc="$(head -n1 "$cfg" | sed "s/^# *//")"; \
+      printf '{"name":"%s","description":"%s","klipper_version":"%s","sha256":"%s","size_bytes":%s}\n' \
+        "$name" "$desc" "$version" "$sha" "$size" > "$out/info.json"; \
+      cat "$out/info.json"; \
+    done
+
+FROM scratch AS firmware-out
+COPY --from=firmware /firmware /
+
 # Cross-compiles on the build machine's architecture (no emulation): `docker build --platform linux/arm64 .` on an
 # amd64 runner produces the Pi image. The runtime stage has no RUN steps, so it never executes target-arch code.
 FROM --platform=$BUILDPLATFORM rust:1-bookworm AS build
@@ -33,6 +60,7 @@ LABEL org.opencontainers.image.source=https://github.com/ruckc/uckprint \
       org.opencontainers.image.description="uckprint: 3D printer host with a job queue and API for uckslice"
 COPY --from=build /out/uckprint /usr/local/bin/uckprint
 COPY config.example.toml /etc/uckprint/config.example.toml
+COPY --from=firmware /firmware /usr/share/uckprint/firmware
 COPY --from=build --chown=10001:10001 /out/data /data
 # Serial devices need the host's dialout group (compose: group_add).
 USER 10001:10001

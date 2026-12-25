@@ -73,6 +73,16 @@ async fn server() -> Server {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg: uckprint::config::Config = toml::from_str(CONFIG).unwrap();
     cfg.data_dir = dir.path().to_path_buf();
+    let fw = dir.path().join("firmware/test-board");
+    std::fs::create_dir_all(&fw).unwrap();
+    std::fs::write(fw.join("firmware.bin"), b"\x00binary").unwrap();
+    std::fs::write(fw.join("firmware.config"), "CONFIG_MACH_STM32G0B1=y\n").unwrap();
+    std::fs::write(
+        fw.join("info.json"),
+        r#"{"name":"test-board","description":"Test","klipper_version":"v0.14.0","sha256":"abc","size_bytes":7}"#,
+    )
+    .unwrap();
+    cfg.firmware_dir = dir.path().join("firmware");
     cfg.validate().unwrap();
     let st = uckprint::start(cfg).unwrap();
     let all: Vec<String> = uckprint::SCOPES.iter().filter(|s| **s != "admin").map(|s| s.to_string()).collect();
@@ -652,4 +662,21 @@ async fn laser_jobs() {
     }
     let (st, e) = s.submit(j, laser_gcode(5, 50.0), None).await;
     assert_eq!((st, e["blocked_reason"].as_str()), (StatusCode::CONFLICT, Some("door_open")), "{e}");
+}
+
+#[tokio::test]
+async fn firmware_downloads() {
+    let s = server().await;
+    // no token needed
+    let l: Value = s.c().get(s.url("/firmware")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(l["firmware"][0]["name"], "test-board");
+    assert_eq!(l["firmware"][0]["download_url"], "/api/v1/firmware/test-board/firmware.bin");
+    let r = s.c().get(s.url("/firmware/test-board/firmware.bin")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-disposition"], "attachment; filename=\"firmware.bin\"");
+    assert_eq!(r.headers()["x-sha256"], "abc");
+    assert_eq!(&r.bytes().await.unwrap()[..], b"\x00binary");
+    for bad in ["/firmware/test-board/info.json", "/firmware/..%2Fetc/firmware.bin", "/firmware/nope/firmware.bin"] {
+        assert_eq!(s.c().get(s.url(bad)).send().await.unwrap().status(), 404, "{bad}");
+    }
 }
