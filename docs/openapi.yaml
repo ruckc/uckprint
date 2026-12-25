@@ -818,7 +818,7 @@ components:
 
     EventType:
       type: string
-      enum: [printer.state, printer.status, printer.readiness, printer.owner, printer.toolhead, printer.enclosure,
+      enum: [printer.state, printer.status, printer.readiness, printer.owner, printer.toolhead, printer.enclosure, printer.console,
              job.created, job.state, job.progress,
              queue.changed, resync]
 
@@ -835,3 +835,4 @@ components:
         printer_status: {$ref: "#/components/schemas/Printer"}
         readiness: {$ref: "#/components/schemas/Readiness"}
         progress: {type: object}
+        line: {type: string, description: "printer.console: one line of printer output"}

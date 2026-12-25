@@ -182,6 +182,7 @@ data: {"job_id":"j_01JF...","printer":"ender5","from":"queued","to":"printing","
 | `printer.state` | connection/state change |
 | `printer.status` | at most once every 2 s while printing (temps, progress, z, layer); every 30 s idle |
 | `printer.readiness` | readiness change (who, filament, nozzle) |
+| `printer.console` | printer output that is not protocol traffic (`data.line`): replies to `POST /printers/{id}/gcode` such as M503, `echo:` messages, Klipper G-code responses |
 | `job.created`, `job.state`, `job.progress` | job lifecycle; progress at most every 5 s or 1 % |
 | `queue.changed` | reorder / hold / release / queue pause |
 

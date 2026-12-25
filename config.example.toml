@@ -44,3 +44,16 @@ source = { type = "mjpeg_url", url = "http://ender5-cam:8080/stream" }
 width = 1280
 height = 720
 max_fps = 15
+
+# A printer running Klipper: uckprint talks to klippy's API socket (no Moonraker) instead of a serial port.
+# klippy's printer.cfg needs [virtual_sdcard] (path = the klipper_gcode_dir below, as klippy sees it), [pause_resume]
+# and [display_status]. See deploy/klipper/ and docs/deploy-pi.md.
+#[[printers]]
+#id = "ender5"
+#name = "Creality Ender 5"
+#driver = "klipper"
+#klipper_socket = "/run/klipper/ender5/klippy.sock"
+#klipper_gcode_dir = "/klipper/ender5/gcodes"   # default <data_dir>/klipper/<id>
+#build_volume = { x = 230, y = 225, z = 300 }
+#nozzles = ["0.4"]
+#cancel_gcode = ["TURN_OFF_HEATERS", "M107", "G91", "G1 Z10 F600", "G90", "G1 X0 Y220 F3000", "M84"]

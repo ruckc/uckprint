@@ -177,6 +177,113 @@ because OctoPrint streams the G-code line by line from the container):
 
 Keep the `ender5`/`a350` OctoPrint services and their rprox routes for as long as switching back should stay possible.
 
+## Ender 5 on Klipper
+
+The Ender 5 moves from Marlin to Klipper (v0.14.0). uckprint drives it through klippy's API socket
+(`driver = "klipper"`); no Moonraker and no web UI. The Ender 5 OctoPrint container goes, and with it the
+switch-back for this printer: going back to Marlin means flashing Marlin again. The A350 stays on Marlin and keeps
+its switch.
+
+Files in this repository:
+
+- `deploy/klipper/firmware/ender5-skr-mini-e3-v3.config`: MCU firmware build config (SKR Mini E3 v3: STM32G0B1, 8 KiB
+  bootloader, 8 MHz crystal, USB). Built into the uckprint image and served by
+  `GET /print/api/v1/firmware/ender5-skr-mini-e3-v3/firmware.bin` (no token needed; `X-Sha256` header).
+- `deploy/klipper/klippy.Dockerfile`: the klippy host, same Klipper commit as the firmware (they must match).
+- `deploy/klipper/ender5/printer.cfg`: the printer config. Values marked `PLACEHOLDER` come from the Marlin settings.
+
+### Before flashing: read the Marlin settings
+
+While the printer still runs Marlin under uckprint, send `M503` through the console and read the replies from the
+`printer.console` SSE events (or `docker logs`). Fill into printer.cfg:
+
+| Marlin (M503)          | printer.cfg                                                   |
+| ---------------------- | ------------------------------------------------------------- |
+| `M92 X Y Z E`          | `rotation_distance` = 3200 / value (16 microsteps, 1.8° motors) |
+| `M851 X Y Z`           | `[bltouch] x_offset`, `y_offset`; `z_offset` = -(M851 Z)       |
+| `M301 P I D`           | `[extruder] pid_Kp/Ki/Kd`                                       |
+| `M304 P I D`           | `[heater_bed] pid_Kp/Ki/Kd`                                     |
+
+### Compose
+
+```yaml
+services:
+  klippy-ender5:
+    build:
+      context: https://github.com/ruckc/uckprint.git#main:deploy/klipper
+      dockerfile: klippy.Dockerfile
+    image: klippy:local
+    pull_policy: build
+    container_name: klippy-ender5
+    restart: unless-stopped
+    profiles: [uckprint]
+    volumes:
+      - /dev:/dev                              # the MCU re-enumerates on FIRMWARE_RESTART
+      - /home/ruckc/klipper/ender5:/printer_data/config   # printer.cfg; chown 10001 (SAVE_CONFIG rewrites it)
+      - klipper-ender5-gcodes:/printer_data/gcodes
+      - klipper-ender5-run:/run/klipper
+    device_cgroup_rules:
+      - c 166:* rmw   # ttyACM*
+    group_add:
+      - "20"          # dialout
+
+  uckprint:
+    # as above, plus:
+    volumes:
+      - klipper-ender5-gcodes:/klipper/ender5/gcodes
+      - klipper-ender5-run:/run/klipper/ender5
+
+volumes:
+  klipper-ender5-gcodes:
+  klipper-ender5-run:
+```
+
+Both images run as uid 10001, so uckprint can connect to klippy's socket and write into its G-code directory.
+uckprint copies each job's file there as `uckprint-<job id>.gcode`, starts it with `SDCARD_PRINT_FILE`, and removes it
+when the job ends.
+
+The `ender5` printer in uckprint's config becomes:
+
+```toml
+[[printers]]
+id = "ender5"
+name = "Creality Ender 5"
+model = "Creality Ender 5, Microswiss NG direct drive, SKR Mini E3 v3 + CR Touch (Klipper)"
+driver = "klipper"
+klipper_socket = "/run/klipper/ender5/klippy.sock"
+klipper_gcode_dir = "/klipper/ender5/gcodes"
+build_volume = { x = 230, y = 225, z = 300 }
+nozzles = ["0.2", "0.4", "0.6", "0.8"]
+sliced_for = ["uckslice Ender 5 (Microswiss NG DD)"]
+cancel_gcode = ["TURN_OFF_HEATERS", "M107", "G91", "G1 Z10 F600", "G90", "G1 X0 Y220 F3000", "M84"]
+```
+
+(no `port`, no `start_released`; `release`/`claim` do not apply to Klipper printers).
+
+### Cutover (Ender 5 idle)
+
+1. Read M503 (above) and fill printer.cfg into `/home/ruckc/klipper/ender5/printer.cfg` (`chown -R 10001:10001`).
+2. Stop and remove the `ender5` OctoPrint service and its rprox route.
+3. Flash: download `firmware.bin`, check its SHA-256 against `X-Sha256`, copy it to the root of a FAT32 SD card,
+   put the card in the SKR Mini E3 v3 and power-cycle the printer. When it worked, the file on the card is renamed
+   `FIRMWARE.CUR`.
+4. `ls -l /dev/serial/by-id/` on the Pi: set `[mcu] serial` in printer.cfg to the `usb-Klipper_stm32g0b1xx_...`
+   path.
+5. Switch uckprint's `ender5` config to the Klipper one above, and `docker compose up -d --build klippy-ender5
+   uckprint`. `GET /print/api/v1/printers/ender5` shows `connected` once klippy is ready; until then `error` carries
+   klippy's own message.
+
+### First start on Klipper
+
+Before printing, check each axis (Klipper's Config_checks): `QUERY_ENDSTOPS`, `STEPPER_BUZZ STEPPER=stepper_x` (and
+y, z, extruder) to confirm directions, `BLTOUCH_DEBUG COMMAND=pin_down`/`pin_up`, then `G28`. Then
+`PROBE_CALIBRATE` (z_offset), `PID_CALIBRATE HEATER=extruder TARGET=220`, `PID_CALIBRATE HEATER=heater_bed
+TARGET=60`, `BED_MESH_CALIBRATE`, and `SAVE_CONFIG` after each. Commands go through
+`POST /print/api/v1/printers/ender5/gcode`; replies arrive as `printer.console` events.
+
+The slicer's start G-code may need changes for Klipper (no `M420`/`G29` mesh commands from Marlin; use
+`BED_MESH_PROFILE LOAD=default` or `BED_MESH_CALIBRATE`). Tell uckslice before the cutover.
+
 ## Data
 
 The volume is `ruckc_uckprint` (compose project prefix). `ender5-cam` needs `docker compose up -d --build ender5-cam`
