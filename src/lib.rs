@@ -6,6 +6,8 @@ pub mod core;
 pub mod db;
 pub mod events;
 pub mod gcode;
+pub mod klipper;
+pub mod klipper_sim;
 pub mod marlin;
 pub mod model;
 pub mod printer;
@@ -41,7 +43,7 @@ pub fn start_with_db(cfg: config::Config, db: db::Db) -> anyhow::Result<api::App
     let core = Arc::new(core::Core::new(cfg, db));
     core.fail_interrupted()?;
     let printers: BTreeMap<_, _> =
-        core.cfg.printers.iter().map(|p| (p.id.clone(), printer::spawn(core.clone(), p.clone()))).collect();
+        core.cfg.printers.iter().map(|p| (p.id.clone(), spawn_printer(core.clone(), p.clone()))).collect();
     let cameras: BTreeMap<_, _> =
         core.cfg.cameras.iter().map(|c| (c.id.clone(), camera::Camera::new(c.clone()))).collect();
     Ok(api::AppState { core, printers: Arc::new(printers), cameras: Arc::new(cameras) })
@@ -57,4 +59,11 @@ pub fn create_token(db: &db::Db, name: &str, scopes: &[String]) -> anyhow::Resul
     let secret = format!("upk_{}", hex::encode(bytes));
     db.token_create(name, &api::hash_token(&secret), scopes)?;
     Ok(secret)
+}
+
+fn spawn_printer(core: Arc<core::Core>, cfg: config::PrinterConfig) -> printer::PrinterHandle {
+    match cfg.driver {
+        config::Driver::Marlin => printer::spawn(core, cfg),
+        config::Driver::Klipper => klipper::spawn(core, cfg),
+    }
 }

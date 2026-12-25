@@ -112,7 +112,7 @@ async fn main() -> anyhow::Result<()> {
                     for p in &cfg.printers {
                         let owner =
                             if core.is_released(&p.id) { "released (OctoPrint may use it)" } else { "uckprint" };
-                        println!("{}\t{}\t{owner}", p.id, p.port);
+                        println!("{}\t{}\t{owner}", p.id, p.endpoint());
                     }
                 }
             }

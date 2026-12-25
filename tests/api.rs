@@ -61,6 +61,16 @@ sim_toolhead = "10W LASER"
 sim_enclosure = "open"
 laser = {}
 
+[[printers]]
+id = "k5"
+name = "Sim Ender 5 on Klipper"
+driver = "klipper"
+klipper_socket = "sim"
+build_volume = { x = 230, y = 225, z = 300 }
+nozzles = ["0.4"]
+sim_line_delay_ms = 4
+cancel_gcode = ["TURN_OFF_HEATERS"]
+
 [[cameras]]
 id = "cam"
 name = "Test camera"
@@ -679,4 +689,82 @@ async fn firmware_downloads() {
     for bad in ["/firmware/test-board/info.json", "/firmware/..%2Fetc/firmware.bin", "/firmware/nope/firmware.bin"] {
         assert_eq!(s.c().get(s.url(bad)).send().await.unwrap().status(), 404, "{bad}");
     }
+}
+
+#[tokio::test]
+async fn klipper_driver() {
+    let s = server().await;
+    s.wait_connected("k5").await;
+    let p = s.get("/printers/k5").await;
+    assert_eq!(p["firmware"]["name"], "Klipper v0.14.0-sim");
+    assert_eq!(p["state"], "idle");
+
+    // a short job runs to completion: uckprint copies it for virtual_sdcard, klippy streams it
+    let (st, job) = s.submit(job_json("k5"), gcode(MODEL, 60, 100.0), None).await;
+    assert_eq!(st, 201, "{job}");
+    let id = job["id"].as_str().unwrap().to_string();
+    s.ready("k5", "pla", "0.4").await;
+    s.wait_job(&id, "printing").await;
+    let done = s.wait_job(&id, "completed").await;
+    assert_eq!(done["progress"]["percent"], 100.0);
+    assert!(done["progress"]["layer"].as_u64().unwrap() >= 6, "{done}");
+    let p = s.get("/printers/k5").await;
+    assert_eq!(p["heaters"]["tool0"]["target"], 210.0, "the print's M104 reached klippy");
+    assert_eq!(p["readiness"]["state"], "needs_reset");
+
+    // pause, resume, cancel (cancel_gcode runs after CANCEL_PRINT)
+    let (st, job) = s.submit(job_json("k5"), gcode(MODEL, 1500, 100.0), None).await;
+    assert_eq!(st, 201, "{job}");
+    let id = job["id"].as_str().unwrap().to_string();
+    s.ready("k5", "pla", "0.4").await;
+    s.wait_job(&id, "printing").await;
+    let (st, _) = s.send(reqwest::Method::POST, &format!("/jobs/{id}/actions"), json!({"action": "pause"})).await;
+    assert_eq!(st, 202);
+    let paused = s.wait_job(&id, "paused").await;
+    let sent = paused["progress"]["bytes_sent"].as_u64().unwrap();
+    assert!(sent > 0);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let p = s.get("/printers/k5").await;
+    assert_eq!(p["state"], "paused");
+    assert_eq!(p["current_job"]["progress"]["bytes_sent"].as_u64().unwrap(), sent, "klippy is paused");
+    let (st, _) = s.send(reqwest::Method::POST, &format!("/jobs/{id}/actions"), json!({"action": "resume"})).await;
+    assert_eq!(st, 202);
+    s.wait_job(&id, "printing").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let j = s.get(&format!("/jobs/{id}")).await;
+    assert_eq!(j["state"], "printing", "a stale paused status must not flip it back: {j}");
+    assert!(j["progress"]["bytes_sent"].as_u64().unwrap() > sent);
+    let (st, _) = s
+        .send(reqwest::Method::POST, &format!("/jobs/{id}/actions"), json!({"action": "cancel", "reason": "test"}))
+        .await;
+    assert_eq!(st, 202);
+    let c = s.wait_job(&id, "cancelled").await;
+    assert_eq!(c["end_reason"], "test");
+    for _ in 0..50 {
+        if s.get("/printers/k5").await["heaters"]["tool0"]["target"] == 0.0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(s.get("/printers/k5").await["heaters"]["tool0"]["target"], 0.0, "cancel_gcode ran");
+
+    // emergency stop shuts klippy down; connect runs FIRMWARE_RESTART
+    let (st, _) = s.send(reqwest::Method::POST, "/printers/k5/actions", json!({"action": "emergency_stop"})).await;
+    assert_eq!(st, 202);
+    for _ in 0..100 {
+        if s.get("/printers/k5").await["state"] == "error" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let p = s.get("/printers/k5").await;
+    assert_eq!(p["state"], "error", "{p}");
+    s.send(reqwest::Method::POST, "/printers/k5/actions", json!({"action": "connect"})).await;
+    for _ in 0..100 {
+        if s.get("/printers/k5").await["state"] == "idle" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(s.get("/printers/k5").await["state"], "idle");
 }

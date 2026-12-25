@@ -199,20 +199,11 @@ impl Running {
     fn progress(&self) -> Progress {
         let pct = if self.total == 0 { 0.0 } else { (self.bytes as f64 / self.total as f64 * 100.0).min(100.0) };
         let elapsed = self.elapsed().as_secs();
-        let p = pct / 100.0;
-        let observed = (p > 0.02).then(|| elapsed as f64 * (1.0 - p) / p);
-        let est = self.estimate.map(|e| e as f64 * (1.0 - p));
-        let remaining = match (est, observed) {
-            (Some(e), Some(o)) => Some(e * (1.0 - p) + o * p),
-            (Some(e), None) => Some(e),
-            (None, Some(o)) if p > 0.05 => Some(o),
-            _ => None,
-        };
         Progress {
             percent: (pct * 100.0).round() / 100.0,
             bytes_sent: self.bytes,
             elapsed_s: elapsed,
-            remaining_s: remaining.map(|r| r.max(0.0).round() as u64),
+            remaining_s: remaining_estimate(pct / 100.0, elapsed, self.estimate),
             layer: self.layer,
             z_mm: self.z,
         }
@@ -1028,7 +1019,21 @@ impl Actor {
     }
 }
 
-fn set_temps(live: &mut Live, t: marlin::Temps) {
+/// Remaining seconds from the fraction done, time spent printing and the slicer estimate: the estimate early on,
+/// the observed rate later.
+pub fn remaining_estimate(p: f64, elapsed: u64, estimate: Option<u64>) -> Option<u64> {
+    let observed = (p > 0.02).then(|| elapsed as f64 * (1.0 - p) / p);
+    let est = estimate.map(|e| e as f64 * (1.0 - p));
+    let remaining = match (est, observed) {
+        (Some(e), Some(o)) => Some(e * (1.0 - p) + o * p),
+        (Some(e), None) => Some(e),
+        (None, Some(o)) if p > 0.05 => Some(o),
+        _ => None,
+    };
+    remaining.map(|r| r.max(0.0).round() as u64)
+}
+
+pub fn set_temps(live: &mut Live, t: marlin::Temps) {
     for (k, (actual, target)) in t {
         live.heaters.insert(k, HeaterStatus { actual, target });
     }

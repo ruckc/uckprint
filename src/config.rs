@@ -26,6 +26,14 @@ pub struct Config {
     pub cameras: Vec<CameraConfig>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Driver {
+    #[default]
+    Marlin,
+    Klipper,
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
 pub struct Volume {
     pub x: f64,
@@ -47,9 +55,21 @@ pub struct PrinterConfig {
     pub name: String,
     #[serde(default)]
     pub model: Option<String>,
-    /// Serial device (e.g. `/dev/ttyACM0`, or a stable `/dev/serial/by-id/...` path), or `sim` for the built-in
-    /// simulated Marlin printer.
+    /// How uckprint drives the printer: `marlin` (serial G-code streaming, default) or `klipper` (Klipper's API
+    /// socket).
+    #[serde(default)]
+    pub driver: Driver,
+    /// Marlin: serial device (e.g. `/dev/ttyACM0`, or a stable `/dev/serial/by-id/...` path), or `sim` for the
+    /// built-in simulated Marlin printer.
+    #[serde(default)]
     pub port: String,
+    /// Klipper: path of klippy's API socket (`klippy -a <path>`), or `sim` for the built-in simulated Klipper.
+    #[serde(default)]
+    pub klipper_socket: Option<String>,
+    /// Klipper: the directory klippy's `[virtual_sdcard] path` points at, as uckprint sees it (a shared volume).
+    /// uckprint copies each job there before starting it. Default: `<data_dir>/klipper/<printer id>`.
+    #[serde(default)]
+    pub klipper_gcode_dir: Option<PathBuf>,
     #[serde(default = "default_baud")]
     pub baud: u32,
     pub build_volume: Volume,
@@ -211,6 +231,21 @@ impl Config {
             if !ids.insert(p.id.clone()) {
                 bail!("duplicate printer id {:?}", p.id);
             }
+            match p.driver {
+                Driver::Marlin if p.port.trim().is_empty() => bail!("printer {:?}: port is required", p.id),
+                Driver::Klipper => {
+                    if p.klipper_socket.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                        bail!("printer {:?}: driver = \"klipper\" needs klipper_socket", p.id);
+                    }
+                    if p.laser.is_some() || p.cnc.is_some() || p.detect_toolhead || p.enclosure {
+                        bail!(
+                            "printer {:?}: laser, cnc, detect_toolhead and enclosure are Snapmaker (Marlin) only",
+                            p.id
+                        );
+                    }
+                }
+                _ => {}
+            }
         }
         let mut cams = HashSet::new();
         for c in &self.cameras {
@@ -277,6 +312,19 @@ impl PrinterConfig {
     }
 
     /// Usable X/Y area for a laser/CNC head.
+    /// Klipper: where job files are placed for klippy's virtual_sdcard.
+    pub fn gcode_dir(&self, data_dir: &std::path::Path) -> PathBuf {
+        self.klipper_gcode_dir.clone().unwrap_or_else(|| data_dir.join("klipper").join(&self.id))
+    }
+
+    /// Where the printer is attached, for display.
+    pub fn endpoint(&self) -> &str {
+        match self.driver {
+            Driver::Marlin => &self.port,
+            Driver::Klipper => self.klipper_socket.as_deref().unwrap_or(""),
+        }
+    }
+
     pub fn work_area(&self, t: crate::model::Tool) -> Area {
         self.tool(t).and_then(|c| c.work_area).unwrap_or(Area { x: self.build_volume.x, y: self.build_volume.y })
     }
