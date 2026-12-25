@@ -114,6 +114,7 @@ impl Core {
     }
 
     /// Record the end of a running job.
+    #[allow(clippy::too_many_arguments)]
     pub fn finish_job(
         &self,
         printer: &str,
