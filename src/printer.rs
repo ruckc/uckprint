@@ -21,7 +21,7 @@ use crate::{
     gcode,
     marlin::{self, Reply},
     model::{JobState, Progress, Tool, Toolhead},
-    queue::{self, Gate},
+    queue::Gate,
     sim,
 };
 
@@ -805,28 +805,16 @@ impl Actor {
         }
         let core = self.core.clone();
         let pid = self.cfg.id.clone();
-        let Ok(paused) = core.db.queue_paused(&pid) else { return };
-        let Ok(readiness) = core.db.readiness(&pid) else { return };
-        let Ok(pending) = core.db.pending_jobs(&pid) else { return };
-        let gate = self.live.gate(paused);
-        let Some(i) = queue::next_startable(&pending, gate, &readiness) else { return };
-        let job = &pending[i];
-        let path = core.data_path(&job.file_path);
-        let file = match tokio::fs::File::open(&path).await {
+        let live = self.live.clone();
+        let Some(job) = core.claim_next(&pid, |paused| live.gate(paused)) else { return };
+        let job = &job;
+        let file = match tokio::fs::File::open(core.data_path(&job.file_path)).await {
             Ok(f) => f,
             Err(e) => {
-                let msg = format!("G-code file missing: {e}");
-                let _ = core.db.set_job_end(&job.id, Some(&msg), None, None);
-                let _ =
-                    core.transition(&job.id, Some(&[JobState::Queued]), JobState::Failed, Some("uckprint"), Some(&msg));
+                core.fail_start(&job.id, &format!("G-code file missing: {e}"));
                 return;
             }
         };
-        match core.transition(&job.id, Some(&[JobState::Queued]), JobState::Starting, Some("uckprint"), None) {
-            Ok(true) => {}
-            _ => return,
-        }
-        let _ = core.needs_reset(&pid, &format!("job {} started", job.id));
         let _ = core.transition(&job.id, None, JobState::Printing, None, None);
         if job.requirements.tool.uses_spindle()
             && let Some(c) = self.conn.as_mut()
@@ -871,16 +859,7 @@ impl Actor {
                 c.prio.push_back("M1006".into());
             }
         }
-        let mut p = j.progress();
-        if to == JobState::Completed {
-            p.percent = 100.0;
-            p.remaining_s = Some(0);
-        }
-        let core = &self.core;
-        let _ = core.db.set_progress(&j.id, &p);
-        let _ = core.db.set_job_end(&j.id, error, by, reason.or(error));
-        let _ = core.transition(&j.id, None, to, by.or(Some("uckprint")), reason.or(error));
-        let _ = core.needs_reset(&self.cfg.id, &format!("job {} {}", j.id, to.as_str()));
+        self.core.finish_job(&self.cfg.id, &j.id, j.progress(), to, error, by, reason);
         info!(printer = %self.cfg.id, job = %j.id, "print {}", to.as_str());
         self.live.current_job = None;
         self.live.progress = None;

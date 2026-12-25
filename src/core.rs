@@ -89,3 +89,48 @@ impl Core {
         Ok(())
     }
 }
+
+impl Core {
+    /// Pick the job that may start now on `printer` (per the start gate), move it queued -> starting -> printing
+    /// and mark the bed as used. None when nothing may start.
+    pub fn claim_next(&self, printer: &str, gate: impl FnOnce(bool) -> crate::queue::Gate) -> Option<Job> {
+        let paused = self.db.queue_paused(printer).ok()?;
+        let readiness = self.db.readiness(printer).ok()?;
+        let pending = self.db.pending_jobs(printer).ok()?;
+        let i = crate::queue::next_startable(&pending, gate(paused), &readiness)?;
+        let job = pending.into_iter().nth(i)?;
+        match self.transition(&job.id, Some(&[JobState::Queued]), JobState::Starting, Some("uckprint"), None) {
+            Ok(true) => {}
+            _ => return None,
+        }
+        let _ = self.needs_reset(printer, &format!("job {} started", job.id));
+        Some(job)
+    }
+
+    /// Fail a claimed job that could not be started.
+    pub fn fail_start(&self, job_id: &str, msg: &str) {
+        let _ = self.db.set_job_end(job_id, Some(msg), None, None);
+        let _ = self.transition(job_id, None, JobState::Failed, Some("uckprint"), Some(msg));
+    }
+
+    /// Record the end of a running job.
+    pub fn finish_job(
+        &self,
+        printer: &str,
+        job_id: &str,
+        mut progress: Progress,
+        to: JobState,
+        error: Option<&str>,
+        by: Option<&str>,
+        reason: Option<&str>,
+    ) {
+        if to == JobState::Completed {
+            progress.percent = 100.0;
+            progress.remaining_s = Some(0);
+        }
+        let _ = self.db.set_progress(job_id, &progress);
+        let _ = self.db.set_job_end(job_id, error, by, reason.or(error));
+        let _ = self.transition(job_id, None, to, by.or(Some("uckprint")), reason.or(error));
+        let _ = self.needs_reset(printer, &format!("job {job_id} {}", to.as_str()));
+    }
+}
