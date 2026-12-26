@@ -38,6 +38,15 @@ build_volume = { x = 200, y = 200, z = 200 }
 sim_resend_every = 7
 
 [[printers]]
+id = "lossy"
+name = "Sim that loses a line"
+port = "sim"
+build_volume = { x = 200, y = 200, z = 200 }
+# line 2 is the M155 S2 sent after the handshake
+sim_drop_line = 2
+comm_timeout_s = 1
+
+[[printers]]
 id = "sm"
 name = "Sim Snapmaker with 10W laser"
 port = "sim"
@@ -789,4 +798,25 @@ async fn console_output_events() {
     }
     assert!(text.contains("\"printer\":\"ender5\""));
     assert!(text.contains("\"printer\":\"k5\""));
+}
+
+#[tokio::test]
+async fn lost_line_is_recovered_while_idle() {
+    // The printer swallows `N2 M155 S2` (temperature autoreport). uckprint's ok timeout must make the firmware
+    // notice the gap (a numbered M105 gets "Line Number is not Last Line Number+1" and a resend), so the idle
+    // printer still ends up reporting temperatures instead of waiting for the next user command.
+    let s = server().await;
+    s.wait_connected("lossy").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let p = s.get("/printers/lossy").await;
+        if p["heaters"]["tool0"]["actual"].is_number() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no temperatures after a lost line: {p}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The lost M155 S2 was resent, so reports keep coming with nothing else sent.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(s.get("/printers/lossy").await["connection"], "connected");
 }

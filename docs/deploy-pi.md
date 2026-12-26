@@ -195,7 +195,7 @@ Files in this repository:
 ### Before flashing: read the Marlin settings
 
 While the printer still runs Marlin under uckprint, send `M503` through the console and read the replies from the
-`printer.console` SSE events (or `docker logs`). Fill into printer.cfg:
+`printer.console` SSE events (or `docker logs`). Fill into printer.cfg (done 2026-12-26: the values are in the file):
 
 | Marlin (M503)          | printer.cfg                                                   |
 | ---------------------- | ------------------------------------------------------------- |

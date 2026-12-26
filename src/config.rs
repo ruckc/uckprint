@@ -116,6 +116,9 @@ pub struct PrinterConfig {
     /// Simulator only: reject every Nth line with a checksum error (exercises resends).
     #[serde(default)]
     pub sim_resend_every: Option<u64>,
+    /// Simulator only: lose the numbered line with this number once (no reply), to exercise lost-line recovery.
+    #[serde(default)]
+    pub sim_drop_line: Option<u64>,
     /// Simulator only: toolhead reported by M1006 (e.g. `3DP`, `10W LASER`, `CNC`); None: M1006 is unknown.
     #[serde(default)]
     pub sim_toolhead: Option<String>,

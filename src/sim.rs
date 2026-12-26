@@ -10,6 +10,8 @@ pub struct SimOptions {
     pub line_delay: Duration,
     /// Corrupt (reject with a resend) every Nth numbered line.
     pub resend_every: Option<u64>,
+    /// Swallow the numbered line with this number once, without any reply (a line lost on the wire).
+    pub drop_line: Option<u64>,
     /// Firmware name reported by M115.
     pub firmware: Option<String>,
     /// Snapmaker toolhead name answered to M1006 (`3DP`, `10W LASER`, `CNC`); None: M1006 is unknown.
@@ -46,6 +48,7 @@ async fn run(dev: DuplexStream, opts: SimOptions) -> std::io::Result<()> {
     let mut bed = Heater { actual: 20.0, target: 0.0 };
     let mut last_n: u64 = 0;
     let mut received: u64 = 0;
+    let mut dropped = false;
     let mut autoreport: Option<Duration> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let mut next_report = tokio::time::Instant::now();
@@ -79,6 +82,10 @@ async fn run(dev: DuplexStream, opts: SimOptions) -> std::io::Result<()> {
                         continue;
                     };
                     let n: u64 = rest.split_whitespace().next().unwrap_or("").parse().unwrap_or(u64::MAX);
+                    if opts.drop_line == Some(n) && !dropped {
+                        dropped = true;
+                        continue;
+                    }
                     received += 1;
                     let corrupt = opts.resend_every.is_some_and(|k| received.is_multiple_of(k));
                     if corrupt || cs.parse::<u8>().ok() != Some(checksum(body)) {

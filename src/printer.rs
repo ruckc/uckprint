@@ -307,6 +307,7 @@ impl Actor {
             let opts = sim::SimOptions {
                 line_delay: Duration::from_millis(self.cfg.sim_line_delay_ms),
                 resend_every: self.cfg.sim_resend_every,
+                drop_line: self.cfg.sim_drop_line,
                 toolhead: self.cfg.sim_toolhead.clone(),
                 enclosure_open: self.cfg.sim_enclosure.as_deref().map(|d| d == "open"),
                 ..Default::default()
@@ -741,6 +742,13 @@ impl Actor {
                         if c.timeouts >= 3 {
                             self.conn_lost("the printer stopped responding");
                             return;
+                        }
+                        // If the line itself was lost rather than its ok, the firmware only notices at the next
+                        // numbered line (and asks for a resend). Send a harmless one now, so an idle printer
+                        // (nothing else queued, e.g. with temperature autoreport) doesn't sit with a lost
+                        // command such as M155 S2 until the next user command.
+                        if !c.prio.iter().any(|p| p == "M105") {
+                            c.prio.push_back("M105".into());
                         }
                     }
                     let spindle_job = self.job.as_ref().is_some_and(|j| j.tool.uses_spindle());
