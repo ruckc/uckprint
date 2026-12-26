@@ -22,8 +22,8 @@ Add to `/home/ruckc/compose.yaml` (profile `uckprint`):
 ```yaml
 services:
   uckprint:
-    # 55b20a3; pin by digest
-    image: ghcr.io/ruckc/uckprint@sha256:97a341f04f72c412fad5885b7f5585daf38beb223bcf9409352daab3864b430b
+    # ebe818f; pin by digest
+    image: ghcr.io/ruckc/uckprint@sha256:615d1e613784a42f5d9c51bf87e7b74aa57c7f708ad2265bdba026da904c6c3d
     container_name: uckprint
     restart: unless-stopped
     profiles: [uckprint]
