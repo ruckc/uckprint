@@ -45,6 +45,9 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
     && cargo build --release --locked --target "$(cat /target)" && rm -rf src
 COPY assets assets
 COPY src src
+# Release version from CI (scripts/next-version.sh); empty for local builds, which report <Cargo.toml version>-dev.
+ARG UCKPRINT_VERSION=
+ENV UCKPRINT_VERSION=$UCKPRINT_VERSION
 RUN touch src/main.rs src/lib.rs && cargo build --release --locked --target "$(cat /target)" \
     && mkdir -p /out/data && cp "target/$(cat /target)/release/uckprint" /out/uckprint
 
@@ -56,8 +59,10 @@ COPY . .
 RUN cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
 
 FROM gcr.io/distroless/cc-debian12:nonroot
+ARG UCKPRINT_VERSION=
 LABEL org.opencontainers.image.source=https://github.com/ruckc/uckprint \
-      org.opencontainers.image.description="uckprint: 3D printer host with a job queue and API for uckslice"
+      org.opencontainers.image.description="uckprint: 3D printer host with a job queue and API for uckslice" \
+      org.opencontainers.image.version=$UCKPRINT_VERSION
 COPY --from=build /out/uckprint /usr/local/bin/uckprint
 COPY config.example.toml /etc/uckprint/config.example.toml
 COPY --from=firmware /firmware /usr/share/uckprint/firmware

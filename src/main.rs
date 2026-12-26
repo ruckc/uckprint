@@ -4,7 +4,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(version, about = "uckprint: 3D printer host with a job queue and API")]
+#[command(version = uckprint::VERSION, about = "uckprint: 3D printer host with a job queue and API")]
 struct Cli {
     /// Configuration file.
     #[arg(long, short, env = "UCKPRINT_CONFIG", default_value = "/etc/uckprint/config.toml", global = true)]
@@ -151,7 +151,7 @@ async fn main() -> anyhow::Result<()> {
             let st = uckprint::start(cfg)?;
             let app = uckprint::api::router(st);
             let l = tokio::net::TcpListener::bind(&listen).await.with_context(|| format!("binding {listen}"))?;
-            tracing::info!("uckprint {} listening on {listen}", env!("CARGO_PKG_VERSION"));
+            tracing::info!("uckprint {} listening on {listen}", uckprint::VERSION);
             axum::serve(l, app)
                 .with_graceful_shutdown(async {
                     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();

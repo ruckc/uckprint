@@ -1,7 +1,11 @@
 name: ci
 # Runs on the enzarb runner (amd64). Tests run in the Dockerfile's `test` stage. The amd64 and arm64 (Pi) images are
-# cross-compiled without emulation and pushed by BuildKit as one multi-arch tag, from main only. (Pushing locally built
+# cross-compiled without emulation and pushed by BuildKit as one multi-arch image, from main only. (Pushing locally built
 # per-arch images with `docker push` failed with "unknown blob" for the cross-built arm64 image.)
+#
+# Versions: every push to main with new commits is a release. scripts/next-version.sh works out the semver version
+# from the Conventional Commit messages since the last v* tag (feat: minor, BREAKING/!: major, anything else patch).
+# The image gets tags X.Y.Z, X.Y, the commit sha and latest; the commit gets the git tag vX.Y.Z.
 on:
   push:
     branches: ['**']
@@ -9,8 +13,13 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write   # the release tag
   packages: write
+
+# One main run at a time, so two releases can't compute the same version.
+concurrency:
+  group: ${{ github.ref == 'refs/heads/main' && 'release' || github.run_id }}
+  cancel-in-progress: false
 
 env:
   IMAGE: ghcr.io/ruckc/uckprint
@@ -21,20 +30,54 @@ jobs:
     runs-on: enzarb
     steps:
       - uses: actions/checkout@v4
-      - name: Test
-        run: docker build --pull --target test .
+        with:
+          fetch-depth: 0   # history and tags for the version
+      - name: Version
+        id: version
+        run: |
+          git fetch --force --tags origin
+          v=$(scripts/next-version.sh)
+          if [ -z "$v" ]; then
+            # Nothing new since the last tag (e.g. a re-run): rebuild that version.
+            v=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*'); v=${v#v}; echo "tag=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "${{ github.ref }}" != "refs/heads/main" ]; then v="$v-dev.$(git rev-parse --short HEAD)"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "version $v"
       - name: Builder
         run: |
-          # Multi-platform output needs a BuildKit builder that supports it; fall back to the default one.
-          docker buildx create --name multi --driver docker-container --use || docker buildx use default
+          # A docker-container BuildKit builder: multi-platform output and registry cache export.
+          docker buildx create --name multi --driver docker-container --use || docker buildx use multi
           docker buildx inspect --bootstrap
       - name: Log in to ghcr.io
         if: github.ref == 'refs/heads/main'
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      # Layer cache in ghcr (tags buildcache-*, mode=max: every stage, including the firmware toolchain and the Rust
+      # dependency build). Every run reads it; main writes it. A source-only change rebuilds only the final compiles.
+      - name: Test
+        run: |
+          cache="--cache-from type=registry,ref=$IMAGE:buildcache-test"
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            cache="$cache --cache-to type=registry,ref=$IMAGE:buildcache-test,mode=max"
+          fi
+          docker buildx build --pull --target test $cache .
       - name: Build (and push from main)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           out=""
+          cache="--cache-from type=registry,ref=$IMAGE:buildcache"
           if [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            out="--push -t $IMAGE:${{ github.sha }} -t $IMAGE:latest"
+            out="--push -t $IMAGE:$VERSION -t $IMAGE:${VERSION%.*} -t $IMAGE:${{ github.sha }} -t $IMAGE:latest"
+            cache="$cache --cache-to type=registry,ref=$IMAGE:buildcache,mode=max"
           fi
-          docker buildx build --pull --platform linux/amd64,linux/arm64 $out .
+          docker buildx build --pull --platform linux/amd64,linux/arm64 --build-arg UCKPRINT_VERSION="$VERSION" $cache $out .
+      - name: Tag the release
+        if: github.ref == 'refs/heads/main' && steps.version.outputs.tag == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git tag "v$VERSION" "${{ github.sha }}"
+          git push origin "v$VERSION"

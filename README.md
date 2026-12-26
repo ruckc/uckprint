@@ -48,3 +48,11 @@ completion, pause/resume/cancel, resend recovery with a printer that rejects eve
 SSE replay, camera snapshot/stream, emergency stop), and the container image on amd64 (healthcheck, sim printers); the arm64 image cross-compiles.
 **Not yet verified: any real printer, the real camera, running the arm64 image, the Pi deployment.** The cancel G-code
 defaults are generic; review `cancel_gcode`/`pause_gcode` per printer before the first real print.
+
+## Versions
+
+Every push to `main` is a release. CI works out the version from the [Conventional Commit](https://www.conventionalcommits.org)
+messages since the last `v*` tag (`scripts/next-version.sh`): a `feat:` commit bumps the minor version, a breaking
+change (`feat!:` or a `BREAKING CHANGE:` footer) the major version (the minor one while the major is 0), and anything
+else the patch. The image is tagged `X.Y.Z`, `X.Y`, the commit sha and `latest`; the commit gets the git tag `vX.Y.Z`.
+`uckprint --version` and `GET /api/v1/info` report it; local builds report `<Cargo.toml version>-dev`.

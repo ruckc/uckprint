@@ -16,6 +16,13 @@ pub mod sim;
 
 use std::{collections::BTreeMap, sync::Arc};
 
+/// Release version: set by CI from the commit history (UCKPRINT_VERSION at build time, see scripts/next-version.sh),
+/// otherwise Cargo.toml's version with a -dev suffix.
+pub const VERSION: &str = match option_env!("UCKPRINT_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
+};
+
 /// Current time, RFC 3339 UTC with milliseconds (sortable as text).
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)

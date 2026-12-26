@@ -210,7 +210,7 @@ While the printer still runs Marlin under uckprint, send `M503` through the cons
 services:
   klippy-ender5:
     build:
-      context: https://github.com/ruckc/uckprint.git#main:deploy/klipper
+      context: https://github.com/ruckc/uckprint.git#cf52e81792a258efbc96e6c04fe2d79a50280a45:deploy/klipper   # a full commit sha: docker rejects short refs
       dockerfile: klippy.Dockerfile
     image: klippy:local
     pull_policy: build
@@ -258,7 +258,9 @@ sliced_for = ["uckslice Ender 5 (Microswiss NG DD)"]
 cancel_gcode = ["TURN_OFF_HEATERS", "M107", "G91", "G1 Z10 F600", "G90", "G1 X0 Y220 F3000", "M84"]
 ```
 
-(no `port`, no `start_released`; `release`/`claim` do not apply to Klipper printers).
+(no `port`, no `start_released`). `release` disconnects uckprint from klippy and `claim` reconnects; the state is kept
+in uckprint's database, so a printer released before the switch to Klipper must be claimed again
+(`docker exec uckprint uckprint printer claim ender5`).
 
 ### Cutover (Ender 5 idle)
 

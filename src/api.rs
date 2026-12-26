@@ -286,7 +286,7 @@ fn printer_json(st: &AppState, id: &str) -> R<Value> {
 async fn info(p: Principal) -> R<Json<Value>> {
     p.require("printers:read")?;
     Ok(Json(json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::VERSION,
         "api_version": "1",
         "features": ["cameras", "readiness", "idempotency", "thumbnails", "reprint", "events", "tools"],
     })))
