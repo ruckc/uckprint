@@ -74,6 +74,21 @@ jobs:
             cache="$cache --cache-to type=registry,ref=$IMAGE:buildcache,mode=max"
           fi
           docker buildx build --pull --platform linux/amd64,linux/arm64 --build-arg UCKPRINT_VERSION="$VERSION" $cache $out .
+      # klippy (deploy/klipper/klippy.Dockerfile), the Klipper host for Klipper printers: built like uckprint (cross,
+      # no emulation, ghcr layer cache), smoke-tested on amd64, pushed from main as $IMAGE:klippy-<Klipper ref> and
+      # $IMAGE:klippy-<sha>. With the cache warm this takes seconds when nothing under deploy/klipper changed.
+      - name: klippy
+        run: |
+          ref=$(sed -n 's/^ARG KLIPPER_REF=//p' deploy/klipper/klippy.Dockerfile)
+          cache="--cache-from type=registry,ref=$IMAGE:buildcache-klippy"
+          docker buildx build --platform linux/amd64 --load -t klippy-test $cache -f deploy/klipper/klippy.Dockerfile deploy/klipper
+          docker run --rm klippy-test python /klipper/klippy/klippy.py --import-test
+          docker run --rm -w /klipper/klippy klippy-test python -c "import chelper; chelper.get_ffi(); print('chelper ok')"
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            docker buildx build --pull --platform linux/amd64,linux/arm64 $cache \
+              --cache-to type=registry,ref=$IMAGE:buildcache-klippy,mode=max \
+              --push -t "$IMAGE:klippy-$ref" -t "$IMAGE:klippy-${{ github.sha }}" -f deploy/klipper/klippy.Dockerfile deploy/klipper
+          fi
       - name: Tag the release
         if: github.ref == 'refs/heads/main' && steps.version.outputs.tag == 'true'
         env:
