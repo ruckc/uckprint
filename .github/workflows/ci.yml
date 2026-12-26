@@ -48,45 +48,37 @@ jobs:
           echo "version $v"
       - name: Builder
         run: |
-          # A docker-container BuildKit builder: multi-platform output and registry cache export.
+          # A docker-container BuildKit builder (multi-platform output); it persists on the runner with its layer cache.
           docker buildx create --name multi --driver docker-container --use || docker buildx use multi
           docker buildx inspect --bootstrap
       - name: Log in to ghcr.io
         if: github.ref == 'refs/heads/main'
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-      # Layer cache in ghcr (tags buildcache-*, mode=max: every stage, including the firmware toolchain and the Rust
-      # dependency build). Every run reads it; main writes it. A source-only change rebuilds only the final compiles.
+      # Caching: the enzarb runner keeps the "multi" BuildKit builder between runs, so its local layer cache is reused
+      # (firmware toolchain, Rust dependency build, klippy). A registry cache (type=registry, mode=max) was tried and
+      # dropped: uploading the compiled test layers to ghcr took longer than building them.
       - name: Test
-        run: |
-          cache="--cache-from type=registry,ref=$IMAGE:buildcache-test"
-          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            cache="$cache --cache-to type=registry,ref=$IMAGE:buildcache-test,mode=max"
-          fi
-          docker buildx build --pull --target test $cache .
+        run: docker buildx build --pull --target test .
       - name: Build (and push from main)
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           out=""
-          cache="--cache-from type=registry,ref=$IMAGE:buildcache"
           if [ "${{ github.ref }}" = "refs/heads/main" ]; then
             out="--push -t $IMAGE:$VERSION -t $IMAGE:${VERSION%.*} -t $IMAGE:${{ github.sha }} -t $IMAGE:latest"
-            cache="$cache --cache-to type=registry,ref=$IMAGE:buildcache,mode=max"
           fi
-          docker buildx build --pull --platform linux/amd64,linux/arm64 --build-arg UCKPRINT_VERSION="$VERSION" $cache $out .
+          docker buildx build --pull --platform linux/amd64,linux/arm64 --build-arg UCKPRINT_VERSION="$VERSION" $out .
       # klippy (deploy/klipper/klippy.Dockerfile), the Klipper host for Klipper printers: built like uckprint (cross,
-      # no emulation, ghcr layer cache), smoke-tested on amd64, pushed from main as $IMAGE:klippy-<Klipper ref> and
+      # no emulation, local layer cache), smoke-tested on amd64, pushed from main as $IMAGE:klippy-<Klipper ref> and
       # $IMAGE:klippy-<sha>. With the cache warm this takes seconds when nothing under deploy/klipper changed.
       - name: klippy
         run: |
           ref=$(sed -n 's/^ARG KLIPPER_REF=//p' deploy/klipper/klippy.Dockerfile)
-          cache="--cache-from type=registry,ref=$IMAGE:buildcache-klippy"
-          docker buildx build --platform linux/amd64 --load -t klippy-test $cache -f deploy/klipper/klippy.Dockerfile deploy/klipper
+          docker buildx build --platform linux/amd64 --load -t klippy-test -f deploy/klipper/klippy.Dockerfile deploy/klipper
           docker run --rm klippy-test python /klipper/klippy/klippy.py --import-test
           docker run --rm -w /klipper/klippy klippy-test python -c "import chelper; chelper.get_ffi(); print('chelper ok')"
           if [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            docker buildx build --pull --platform linux/amd64,linux/arm64 $cache \
-              --cache-to type=registry,ref=$IMAGE:buildcache-klippy,mode=max \
+            docker buildx build --pull --platform linux/amd64,linux/arm64 \
               --push -t "$IMAGE:klippy-$ref" -t "$IMAGE:klippy-${{ github.sha }}" -f deploy/klipper/klippy.Dockerfile deploy/klipper
           fi
       - name: Tag the release
@@ -95,4 +87,10 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           git tag "v$VERSION" "${{ github.sha }}"
-          git push origin "v$VERSION"
+          # GitHub refuses tags from the workflow token on a commit that changes .github/workflows ("without
+          # `workflows` permission"). The image is already pushed then: warn instead of failing, and the tag is made
+          # by hand (git tag vX.Y.Z <sha> && git push origin vX.Y.Z); until then the next run reuses this version.
+          if ! git push origin "v$VERSION" 2>push.err; then
+            cat push.err
+            echo "::warning::release tag v$VERSION was not pushed (see above); create it by hand"
+          fi
