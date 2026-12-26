@@ -200,7 +200,7 @@ While the printer still runs Marlin under uckprint, send `M503` through the cons
 | Marlin (M503)          | printer.cfg                                                   |
 | ---------------------- | ------------------------------------------------------------- |
 | `M92 X Y Z E`          | `rotation_distance` = 3200 / value (16 microsteps, 1.8° motors) |
-| `M851 X Y Z`           | `[bltouch] x_offset`, `y_offset`; `z_offset` = -(M851 Z)       |
+| `M851 X Y Z`           | not needed: the probe gets new offsets on its new bracket      |
 | `M301 P I D`           | `[extruder] pid_Kp/Ki/Kd`                                       |
 | `M304 P I D`           | `[heater_bed] pid_Kp/Ki/Kd`                                     |
 
@@ -248,7 +248,7 @@ The `ender5` printer in uckprint's config becomes:
 [[printers]]
 id = "ender5"
 name = "Creality Ender 5"
-model = "Creality Ender 5, Microswiss NG direct drive, SKR Mini E3 v3 + CR Touch (Klipper)"
+model = "Creality Ender 5, Microswiss NG direct drive, SKR Mini E3 v3 (Klipper)"
 driver = "klipper"
 klipper_socket = "/run/klipper/ender5/klippy.sock"
 klipper_gcode_dir = "/klipper/ender5/gcodes"
@@ -275,14 +275,29 @@ cancel_gcode = ["TURN_OFF_HEATERS", "M107", "G91", "G1 Z10 F600", "G90", "G1 X0 
 
 ### First start on Klipper
 
-Before printing, check each axis (Klipper's Config_checks): `QUERY_ENDSTOPS`, `STEPPER_BUZZ STEPPER=stepper_x` (and
-y, z, extruder) to confirm directions, `BLTOUCH_DEBUG COMMAND=pin_down`/`pin_up`, then `G28`. Then
-`PROBE_CALIBRATE` (z_offset), `PID_CALIBRATE HEATER=extruder TARGET=220`, `PID_CALIBRATE HEATER=heater_bed
-TARGET=60`, `BED_MESH_CALIBRATE`, and `SAVE_CONFIG` after each. Commands go through
+The CR Touch is not mounted yet (its bracket gets printed first), so Z homes on the stock limit switch on the Z-STOP
+header, and the bed is levelled by hand. Check that the switch is plugged in before the first `G28`.
+
+Before printing, check each axis (Klipper's Config_checks): `QUERY_ENDSTOPS` (press the Z switch by hand: it must
+read `TRIGGERED`), `STEPPER_BUZZ STEPPER=stepper_x` (and y, z, extruder) to confirm directions, then `G28`. Then
+`BED_SCREWS_ADJUST` (paper test at each screw; `ACCEPT`/`ADJUSTED`), `PID_CALIBRATE HEATER=extruder TARGET=220`
+and `PID_CALIBRATE HEATER=heater_bed TARGET=60`, with `SAVE_CONFIG` after each. Commands go through
 `POST /print/api/v1/printers/ender5/gcode`; replies arrive as `printer.console` events.
 
-The slicer's start G-code may need changes for Klipper (no `M420`/`G29` mesh commands from Marlin; use
-`BED_MESH_PROFILE LOAD=default` or `BED_MESH_CALIBRATE`). Tell uckslice before the cutover.
+The slicer's start G-code may need changes for Klipper: drop Marlin's `M420`/`G29` mesh commands while there is no
+probe. Tell uckslice before the cutover.
+
+### Mounting the CR Touch later
+
+No reflash: Klipper's MCU firmware has no probe-specific code, so this is a printer.cfg change only. Once the
+bracket is printed and the probe is wired to the probe header:
+
+1. In printer.cfg, uncomment `[bltouch]`, `[safe_z_home]` and `[bed_mesh]`. In `[stepper_z]`, set
+   `endstop_pin: probe:z_virtual_endstop`, remove `position_endstop` and add `position_min: -3`. Measure the probe's
+   X/Y offset from the nozzle on the new bracket for `x_offset`/`y_offset`.
+2. `FIRMWARE_RESTART`, then `BLTOUCH_DEBUG COMMAND=pin_down`/`pin_up`, `G28`, `PROBE_CALIBRATE` (z_offset),
+   `BED_MESH_CALIBRATE`, `SAVE_CONFIG`.
+3. Add `BED_MESH_PROFILE LOAD=default` (or `BED_MESH_CALIBRATE`) to the slicer's start G-code.
 
 ## Data
 
