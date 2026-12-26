@@ -41,14 +41,17 @@ ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
     AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
-    && cargo build --release --locked --target "$(cat /target)" && rm -rf src
 COPY assets assets
 COPY src src
 # Release version from CI (scripts/next-version.sh); empty for local builds, which report <Cargo.toml version>-dev.
 ARG UCKPRINT_VERSION=
 ENV UCKPRINT_VERSION=$UCKPRINT_VERSION
-RUN touch src/main.rs src/lib.rs && cargo build --release --locked --target "$(cat /target)" \
+# Cache mounts keep cargo's registry and build directory in the (persistent) BuildKit builder between builds, so
+# only what changed is recompiled. They are not part of any layer, hence the copy to /out.
+ARG TARGETARCH
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-target-release-$TARGETARCH,target=/src/target,sharing=locked \
+    cargo build --release --locked --target "$(cat /target)" \
     && mkdir -p /out/data && cp "target/$(cat /target)/release/uckprint" /out/uckprint
 
 # CI: `docker build --target test .` runs formatting, lints and all tests natively.
@@ -56,7 +59,9 @@ FROM rust:1-bookworm AS test
 RUN rustup component add clippy rustfmt
 WORKDIR /src
 COPY . .
-RUN cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-target-test,target=/src/target,sharing=locked \
+    cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 ARG UCKPRINT_VERSION=

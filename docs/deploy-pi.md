@@ -4,7 +4,7 @@ uckprint replaces the `ender5` and `a350` OctoPrint containers in the Pi's compo
 rprox serves it at `/print`; uckslice (enzarb, `slice.ruck.io`) reaches it at `http://192.168.23.78/print/api/v1`
 through the one egress hole it already has (TCP 80 to the Pi).
 
-Deployed 2026-12-22 (image 55b20a3, both printers released to OctoPrint). Backup of the previous compose file:
+Deployed 2026-12-22 (image 55b20a3, both printers released to OctoPrint); 0.2.0 with the Ender 5 on Klipper since 2026-12-26. Backup of the previous compose file:
 `~/compose.yaml.bak-pre-uckprint-2026-12-22`. The switch script is installed as `~/printer-switch.sh`.
 
 ## Image
@@ -22,8 +22,8 @@ Add to `/home/ruckc/compose.yaml` (profile `uckprint`):
 ```yaml
 services:
   uckprint:
-    # ebe818f; pin by digest
-    image: ghcr.io/ruckc/uckprint@sha256:615d1e613784a42f5d9c51bf87e7b74aa57c7f708ad2265bdba026da904c6c3d
+    # 0.2.0 (0e859f5); pin by digest
+    image: ghcr.io/ruckc/uckprint@sha256:752a7f10be13fa7c997123daa34a516903958d6639a204147e0ae9ebd7434797
     container_name: uckprint
     restart: unless-stopped
     profiles: [uckprint]
@@ -189,7 +189,8 @@ Files in this repository:
 - `deploy/klipper/firmware/ender5-skr-mini-e3-v3.config`: MCU firmware build config (SKR Mini E3 v3: STM32G0B1, 8 KiB
   bootloader, 8 MHz crystal, USB). Built into the uckprint image and served by
   `GET /print/api/v1/firmware/ender5-skr-mini-e3-v3/firmware.bin` (no token needed; `X-Sha256` header).
-- `deploy/klipper/klippy.Dockerfile`: the klippy host, same Klipper commit as the firmware (they must match).
+- `deploy/klipper/klippy.Dockerfile`: the klippy host, same Klipper commit as the firmware (they must match). CI builds it
+  for amd64 and arm64 and pushes `ghcr.io/ruckc/uckprint:klippy-<Klipper ref>` (and `:klippy-<sha>`).
 - `deploy/klipper/ender5/printer.cfg`: the printer config. Values marked `PLACEHOLDER` come from the Marlin settings.
 
 ### Before flashing: read the Marlin settings
@@ -209,11 +210,8 @@ While the printer still runs Marlin under uckprint, send `M503` through the cons
 ```yaml
 services:
   klippy-ender5:
-    build:
-      context: https://github.com/ruckc/uckprint.git#cf52e81792a258efbc96e6c04fe2d79a50280a45:deploy/klipper   # a full commit sha: docker rejects short refs
-      dockerfile: klippy.Dockerfile
-    image: klippy:local
-    pull_policy: build
+    # klippy-v0.14.0, built by CI (deploy/klipper/klippy.Dockerfile); pin by digest
+    image: ghcr.io/ruckc/uckprint@sha256:ee2932c0d76052ff6645d53de63552da2ea9575069aebc0d1191bdcd5339970f
     container_name: klippy-ender5
     restart: unless-stopped
     profiles: [uckprint]
@@ -271,7 +269,7 @@ in uckprint's database, so a printer released before the switch to Klipper must 
    `FIRMWARE.CUR`.
 4. `ls -l /dev/serial/by-id/` on the Pi: set `[mcu] serial` in printer.cfg to the `usb-Klipper_stm32g0b1xx_...`
    path.
-5. Switch uckprint's `ender5` config to the Klipper one above, and `docker compose up -d --build klippy-ender5
+5. Switch uckprint's `ender5` config to the Klipper one above, and `docker compose up -d klippy-ender5
    uckprint`. `GET /print/api/v1/printers/ender5` shows `connected` once klippy is ready; until then `error` carries
    klippy's own message.
 
