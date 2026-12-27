@@ -469,6 +469,9 @@ impl KActor {
                 self.live.connection = "connected";
                 self.live.state = "error";
                 self.live.error = Some(format!("Klipper {}: {}", s.webhooks_state, s.webhooks_message.trim()));
+                // The MCU has switched every heater off, and klippy stops updating its heater status: the last values
+                // (e.g. still at temperature, with targets) would look live. Report none until klippy is ready again.
+                self.live.heaters.clear();
             }
             _ => {
                 self.live.connection = "connecting";
@@ -478,7 +481,7 @@ impl KActor {
                 }
             }
         }
-        if ready {
+        if ready && s.webhooks_state == "ready" {
             self.live.heaters.insert("tool0".into(), HeaterStatus { actual: s.extruder.0, target: Some(s.extruder.1) });
             self.live.heaters.insert("bed".into(), HeaterStatus { actual: s.bed.0, target: Some(s.bed.1) });
         }

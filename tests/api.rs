@@ -768,6 +768,15 @@ async fn klipper_driver() {
     }
     let p = s.get("/printers/k5").await;
     assert_eq!(p["state"], "error", "{p}");
+    // the last heater readings would look live while Klipper is shut down (its MCU has turned the heaters off)
+    for _ in 0..40 {
+        if s.get("/printers/k5").await["heaters"].as_object().is_some_and(|h| h.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let p = s.get("/printers/k5").await;
+    assert_eq!(p["heaters"], json!({}), "no stale heaters while shut down: {p}");
     s.send(reqwest::Method::POST, "/printers/k5/actions", json!({"action": "connect"})).await;
     for _ in 0..100 {
         if s.get("/printers/k5").await["state"] == "idle" {
