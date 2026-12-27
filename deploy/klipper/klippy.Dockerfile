@@ -16,6 +16,8 @@ ARG KLIPPER_COMMIT=c9559fa04ec6b11fb1a9a1610903546319fcf310
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/* \
     && git clone --depth 1 --branch "$KLIPPER_REF" https://github.com/Klipper3d/klipper.git /klipper \
     && test "$(git -C /klipper rev-parse HEAD)" = "$KLIPPER_COMMIT" \
+    # klippy reports this version when there is no .git (otherwise "?")
+    && git -C /klipper describe --always --tags --long > /klipper/klippy/.version \
     && rm -rf /klipper/.git /klipper/docs /klipper/config/*.cfg.orig \
     && mkdir -p /dirs/printer_data/config /dirs/printer_data/gcodes /dirs/run/klipper
 
