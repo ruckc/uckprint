@@ -829,3 +829,40 @@ async fn lost_line_is_recovered_while_idle() {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(s.get("/printers/lossy").await["connection"], "connected");
 }
+
+#[tokio::test]
+async fn printer_controls() {
+    let s = server().await;
+    s.wait_connected("ender5").await;
+    s.wait_connected("k5").await;
+    let act = |printer: &'static str, body: Value| {
+        let s = &s;
+        async move { s.send(reqwest::Method::POST, &format!("/printers/{printer}/actions"), body).await }
+    };
+    for printer in ["ender5", "k5"] {
+        for body in [
+            json!({"action": "home", "axes": ["x", "y", "z"]}),
+            json!({"action": "move", "x": 10, "y": -5}),
+            json!({"action": "move", "z": 2, "speed_mm_s": 3}),
+            json!({"action": "extrude", "length_mm": 5}),
+            json!({"action": "extrude", "length_mm": -2, "speed_mm_s": 20}),
+            json!({"action": "fan", "speed": 0.5}),
+            json!({"action": "fan", "speed": 0}),
+            json!({"action": "motors_off"}),
+        ] {
+            let (st, e) = act(printer, body.clone()).await;
+            assert_eq!(st, 202, "{printer} {body}: {e}");
+        }
+        for body in [
+            json!({"action": "move"}),
+            json!({"action": "move", "x": 900}),
+            json!({"action": "move", "x": 1, "speed_mm_s": 0}),
+            json!({"action": "extrude", "length_mm": 0}),
+            json!({"action": "extrude", "length_mm": 500}),
+            json!({"action": "fan", "speed": 1.5}),
+        ] {
+            let (st, e) = act(printer, body.clone()).await;
+            assert!(st.is_client_error() && st != 409, "{printer} {body}: {st} {e}");
+        }
+    }
+}

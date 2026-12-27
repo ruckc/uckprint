@@ -792,6 +792,32 @@ components:
           properties: {action: {const: cooldown}}
         - type: object
           required: [action]
+          description: Relative jog in mm (at least one axis). Refused while printing. Klipper refuses moves on unhomed axes.
+          properties:
+            action: {const: move}
+            x: {type: number, minimum: -500, maximum: 500}
+            y: {type: number, minimum: -500, maximum: 500}
+            z: {type: number, minimum: -500, maximum: 500}
+            speed_mm_s: {type: number, minimum: 0.1, maximum: 500, description: "default 50, or 5 for Z-only moves"}
+        - type: object
+          required: [action, length_mm]
+          description: Extrude (positive) or retract (negative). Refused while printing; the firmware refuses it below its minimum extrusion temperature.
+          properties:
+            action: {const: extrude}
+            length_mm: {type: number, minimum: -200, maximum: 200, not: {const: 0}}
+            speed_mm_s: {type: number, minimum: 0.1, maximum: 50, default: 5}
+        - type: object
+          required: [action, speed]
+          description: Part-cooling fan (allowed while printing)
+          properties:
+            action: {const: fan}
+            speed: {type: number, minimum: 0, maximum: 1}
+        - type: object
+          required: [action]
+          description: Disable the stepper motors (the axes need homing again). Refused while printing.
+          properties: {action: {const: motors_off}}
+        - type: object
+          required: [action]
           properties: {action: {const: emergency_stop}}
         - type: object
           required: [action]

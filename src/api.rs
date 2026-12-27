@@ -421,6 +421,23 @@ enum PrinterActionBody {
         target: f64,
     },
     Cooldown,
+    /// Relative jog (mm); speed in mm/s (default 50 for X/Y, 5 for Z-only moves).
+    Move {
+        x: Option<f64>,
+        y: Option<f64>,
+        z: Option<f64>,
+        speed_mm_s: Option<f64>,
+    },
+    /// Extrude (positive length) or retract (negative), mm; speed in mm/s (default 5).
+    Extrude {
+        length_mm: f64,
+        speed_mm_s: Option<f64>,
+    },
+    /// Part-cooling fan speed, 0.0 (off) to 1.0.
+    Fan {
+        speed: f64,
+    },
+    MotorsOff,
     EmergencyStop,
     /// Close the port and leave the printer to another host (OctoPrint) until `claim`. Persists across restarts.
     Release,
@@ -467,6 +484,38 @@ async fn printer_action(
             h.call(|reply| Cmd::Control { control: Control::SetTemperature { heater, target }, reply }).await?
         }
         PrinterActionBody::Cooldown => h.call(|reply| Cmd::Control { control: Control::Cooldown, reply }).await?,
+        PrinterActionBody::Move { x, y, z, speed_mm_s } => {
+            let axes = [x, y, z];
+            if axes.iter().all(Option::is_none) {
+                return Err(ApiError::invalid("give at least one of x, y, z (mm, relative)"));
+            }
+            if axes.iter().flatten().any(|d| !d.is_finite() || d.abs() > 500.0) {
+                return Err(ApiError::invalid("each move must be within ±500 mm"));
+            }
+            let default = if x.is_none() && y.is_none() { 5.0 } else { 50.0 };
+            let speed = speed_mm_s.unwrap_or(default);
+            if !(0.1..=500.0).contains(&speed) {
+                return Err(ApiError::invalid("speed_mm_s must be between 0.1 and 500"));
+            }
+            h.call(|reply| Cmd::Control { control: Control::Move { x, y, z, speed }, reply }).await?
+        }
+        PrinterActionBody::Extrude { length_mm, speed_mm_s } => {
+            if !length_mm.is_finite() || length_mm == 0.0 || length_mm.abs() > 200.0 {
+                return Err(ApiError::invalid("length_mm must be non-zero and within ±200"));
+            }
+            let speed = speed_mm_s.unwrap_or(5.0);
+            if !(0.1..=50.0).contains(&speed) {
+                return Err(ApiError::invalid("speed_mm_s must be between 0.1 and 50"));
+            }
+            h.call(|reply| Cmd::Control { control: Control::Extrude { length: length_mm, speed }, reply }).await?
+        }
+        PrinterActionBody::Fan { speed } => {
+            if !(0.0..=1.0).contains(&speed) {
+                return Err(ApiError::invalid("speed must be between 0.0 and 1.0"));
+            }
+            h.call(|reply| Cmd::Control { control: Control::Fan(speed), reply }).await?
+        }
+        PrinterActionBody::MotorsOff => h.call(|reply| Cmd::Control { control: Control::MotorsOff, reply }).await?,
         b @ (PrinterActionBody::Release | PrinterActionBody::Claim) => {
             let release = matches!(b, PrinterActionBody::Release);
             st.core

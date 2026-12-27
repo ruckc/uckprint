@@ -77,8 +77,65 @@ pub type Reply_ = oneshot::Sender<Result<(), ActErr>>;
 #[derive(Debug)]
 pub enum Control {
     Home(Vec<char>),
-    SetTemperature { heater: String, target: f64 },
+    SetTemperature {
+        heater: String,
+        target: f64,
+    },
     Cooldown,
+    /// Relative jog in mm at `speed` mm/s.
+    Move {
+        x: Option<f64>,
+        y: Option<f64>,
+        z: Option<f64>,
+        speed: f64,
+    },
+    /// Extrude (positive) or retract (negative) `length` mm at `speed` mm/s.
+    Extrude {
+        length: f64,
+        speed: f64,
+    },
+    /// Part-cooling fan, 0.0 to 1.0.
+    Fan(f64),
+    MotorsOff,
+}
+
+impl Control {
+    /// Adjustments that are safe during a print (temperatures, fan); motion is refused then.
+    pub fn allowed_while_printing(&self) -> bool {
+        matches!(self, Control::SetTemperature { .. } | Control::Cooldown | Control::Fan(_))
+    }
+
+    /// The G-code for controls that are the same on Marlin and Klipper (all but cooldown).
+    pub fn gcode(&self) -> Vec<String> {
+        let f = |mm_s: f64| (mm_s * 60.0).round();
+        match self {
+            Control::Home(axes) => {
+                let a: String = axes.iter().map(|a| format!(" {}", a.to_ascii_uppercase())).collect();
+                vec![format!("G28{a}")]
+            }
+            Control::SetTemperature { heater, target } => {
+                let code = if heater == "bed" { "M140" } else { "M104" };
+                vec![format!("{code} S{target}")]
+            }
+            Control::Cooldown => vec!["M104 S0".into(), "M140 S0".into()],
+            Control::Move { x, y, z, speed } => {
+                let mut g = String::from("G1");
+                for (axis, d) in [('X', x), ('Y', y), ('Z', z)] {
+                    if let Some(d) = d {
+                        g += &format!(" {axis}{d}");
+                    }
+                }
+                g += &format!(" F{}", f(*speed));
+                vec!["G91".into(), g, "G90".into()]
+            }
+            Control::Extrude { length, speed } => {
+                vec!["M83".into(), format!("G1 E{length} F{}", f(*speed))]
+            }
+            Control::Fan(s) if *s <= 0.0 => vec!["M107".into()],
+            Control::Fan(s) => vec![format!("M106 S{}", (s.min(1.0) * 255.0).round())],
+            Control::MotorsOff => vec!["M84".into()],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -989,23 +1046,9 @@ impl Actor {
                 let _ = reply.send(r);
             }
             Cmd::Control { control, reply } => {
-                let allow_printing = !matches!(control, Control::Home(_));
-                let r = self.require_ready(allow_printing).map(|_| {
+                let r = self.require_ready(control.allowed_while_printing()).map(|_| {
                     let c = self.conn.as_mut().unwrap();
-                    match control {
-                        Control::Home(axes) => {
-                            let a: String = axes.iter().map(|a| format!(" {}", a.to_ascii_uppercase())).collect();
-                            c.prio.push_back(format!("G28{a}"));
-                        }
-                        Control::SetTemperature { heater, target } => {
-                            let code = if heater == "bed" { "M140" } else { "M104" };
-                            c.prio.push_back(format!("{code} S{target}"));
-                        }
-                        Control::Cooldown => {
-                            c.prio.push_back("M104 S0".into());
-                            c.prio.push_back("M140 S0".into());
-                        }
-                    }
+                    c.prio.extend(control.gcode());
                 });
                 let _ = reply.send(r);
             }
@@ -1052,5 +1095,26 @@ pub fn remaining_estimate(p: f64, elapsed: u64, estimate: Option<u64>) -> Option
 pub fn set_temps(live: &mut Live, t: marlin::Temps) {
     for (k, (actual, target)) in t {
         live.heaters.insert(k, HeaterStatus { actual, target });
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::Control;
+
+    #[test]
+    fn control_gcode() {
+        let mv = Control::Move { x: Some(10.0), y: None, z: Some(-0.5), speed: 50.0 };
+        assert_eq!(mv.gcode(), ["G91", "G1 X10 Z-0.5 F3000", "G90"]);
+        assert_eq!(Control::Extrude { length: -2.5, speed: 5.0 }.gcode(), ["M83", "G1 E-2.5 F300"]);
+        assert_eq!(Control::Fan(0.5).gcode(), ["M106 S128"]);
+        assert_eq!(Control::Fan(0.0).gcode(), ["M107"]);
+        assert_eq!(Control::Fan(1.0).gcode(), ["M106 S255"]);
+        assert_eq!(Control::MotorsOff.gcode(), ["M84"]);
+        assert_eq!(Control::Home(vec!['x', 'y']).gcode(), ["G28 X Y"]);
+        assert!(Control::Fan(0.3).allowed_while_printing());
+        assert!(!mv.allowed_while_printing());
+        assert!(!Control::Extrude { length: 1.0, speed: 5.0 }.allowed_while_printing());
+        assert!(!Control::MotorsOff.allowed_while_printing());
     }
 }

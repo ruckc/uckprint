@@ -843,17 +843,9 @@ impl KActor {
                 self.reply(reply, r).await;
             }
             Cmd::Control { control, reply } => {
-                let allow_printing = !matches!(control, Control::Home(_));
-                let r = self.require_ready(allow_printing).map(|_| match control {
-                    Control::Home(axes) => {
-                        let a: String = axes.iter().map(|a| format!(" {}", a.to_ascii_uppercase())).collect();
-                        vec![format!("G28{a}")]
-                    }
-                    Control::SetTemperature { heater, target } => {
-                        let code = if heater == "bed" { "M140" } else { "M104" };
-                        vec![format!("{code} S{target}")]
-                    }
+                let r = self.require_ready(control.allowed_while_printing()).map(|_| match control {
                     Control::Cooldown => vec!["TURN_OFF_HEATERS".into()],
+                    c => c.gcode(),
                 });
                 self.reply(reply, r).await;
             }
