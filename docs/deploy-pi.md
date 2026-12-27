@@ -4,7 +4,7 @@ uckprint replaces the `ender5` and `a350` OctoPrint containers in the Pi's compo
 rprox serves it at `/print`; uckslice (enzarb, `slice.ruck.io`) reaches it at `http://192.168.23.78/print/api/v1`
 through the one egress hole it already has (TCP 80 to the Pi).
 
-Deployed 2026-12-22 (image 55b20a3, both printers released to OctoPrint); 0.2.0 with the Ender 5 on Klipper since 2026-12-26. Backup of the previous compose file:
+Deployed 2026-12-22 (image 55b20a3, both printers released to OctoPrint); 0.2.0 with the Ender 5 on Klipper since 2026-12-26; 0.4.0 (controls, timelapse) since 2026-12-27. Backup of the previous compose file:
 `~/compose.yaml.bak-pre-uckprint-2026-12-22`. The switch script is installed as `~/printer-switch.sh`.
 
 ## Image
@@ -22,8 +22,8 @@ Add to `/home/ruckc/compose.yaml` (profile `uckprint`):
 ```yaml
 services:
   uckprint:
-    # 0.2.0 (0e859f5); pin by digest
-    image: ghcr.io/ruckc/uckprint@sha256:752a7f10be13fa7c997123daa34a516903958d6639a204147e0ae9ebd7434797
+    # 0.4.0 (f3c0bd8); pin by digest
+    image: ghcr.io/ruckc/uckprint@sha256:156434f71f68b9f0f612b84bc66940a05dd8a0d11d42addabadbd1a999dff2f4
     container_name: uckprint
     restart: unless-stopped
     profiles: [uckprint]
@@ -298,6 +298,15 @@ bracket is printed and the probe is wired to the probe header:
 2. `FIRMWARE_RESTART`, then `BLTOUCH_DEBUG COMMAND=pin_down`/`pin_up`, `G28`, `PROBE_CALIBRATE` (z_offset),
    `BED_MESH_CALIBRATE`, `SAVE_CONFIG`.
 3. Add `BED_MESH_PROFILE LOAD=default` (or `BED_MESH_CALIBRATE`) to the slicer's start G-code.
+
+### Timelapse macro
+
+`[gcode_macro TIMELAPSE_FRAME]` (end of printer.cfg) must be in the Pi's printer.cfg before uckslice sends
+timelapse jobs: uckprint refuses them otherwise (it reads the macro list when Klipper becomes ready). Append the
+section from the repo's copy (keep the Pi's `[mcu] serial`), then, with the printer idle, send `RESTART` (a host
+restart that re-reads the config, no firmware restart needed). Check `firmware.capabilities.timelapse_macro` is
+`true` on `/print/api/v1/printers/ender5`. The park point (`variable_park_x`/`park_y`) assumes the camera at the
+front facing back; change it there if the camera moves.
 
 ## Data
 
