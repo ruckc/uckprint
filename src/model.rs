@@ -109,6 +109,9 @@ pub struct GcodeMetadata {
     /// job's own coordinates (relative to the work origin set on the machine).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_bounds_mm: Option<[f64; 4]>,
+    /// Number of `TIMELAPSE_FRAME` commands: a layer-parked timelapse job. Always taken from the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timelapse_frames: Option<u32>,
 }
 
 impl GcodeMetadata {
@@ -241,6 +244,14 @@ pub struct Job {
     pub preview_path: Option<String>,
     #[serde(skip)]
     pub hold: bool,
+    /// Timelapse jobs (`metadata.timelapse_frames`): frames captured so far. Null for other jobs.
+    pub timelapse: Option<TimelapseInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TimelapseInfo {
+    pub frames: u32,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

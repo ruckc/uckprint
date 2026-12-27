@@ -141,6 +141,25 @@ needs to send only the file and requirements. Values uckslice sends in `metadata
 Headless Orca emits no thumbnails, so a submit may carry an optional `preview` part (PNG/JPEG) served at
 `/jobs/{id}/thumbnail`.
 
+### Timelapse (layer-parked)
+
+A G-code file that calls `TIMELAPSE_FRAME` (uckslice adds it to Orca's `layer_change_gcode` when the user asks for
+a timelapse) is a timelapse job: `metadata.timelapse_frames` counts the calls, and uckprint keeps the printer's
+camera streaming for the whole print. `TIMELAPSE_FRAME` is a Klipper macro (`deploy/klipper/ender5/printer.cfg`)
+that lifts Z 0.4 mm, parks the head out of the camera's view, waits for the moves (`M400`), prints
+`uckprint timelapse_frame` on the console, dwells 400 ms, and returns. On that line uckprint saves the first camera
+frame received 150 ms or more after it. The macro does not retract unless asked (`RETRACT=`, clamped to 0-0.5 mm and
+undone exactly), because the slicer has already retracted for the layer change.
+
+- Submitting such a file to a printer that cannot run it is refused with 422 `unsupported_command`: a Marlin
+  printer, a printer no camera films, or a Klipper printer whose config has no `TIMELAPSE_FRAME` macro (reported as
+  `firmware.capabilities.timelapse_macro`). An unknown command would stop the print. If the macro disappears after
+  submit, the job fails at start instead.
+- The job's `timelapse` is `{frames, url}` (null for other jobs), and each saved frame sends `job.timelapse_frame`
+  (`data.n`).
+- Frames stay on the Pi until `DELETE /jobs/{id}/timelapse` (after the client has stored its video), until the job
+  is deleted, or for 14 days after the job ends. Rendering the video is the client's job (uckslice runs ffmpeg).
+
 ## Endpoints (summary)
 
 | Method | Path | Scope | Purpose |
@@ -162,6 +181,10 @@ Headless Orca emits no thumbnails, so a submit may carry an optional `preview` p
 | DELETE | `/jobs/{id}` | `jobs:write` | remove a terminal or queued job and its file |
 | GET | `/jobs/{id}/gcode` | `printers:read` | the stored file |
 | GET | `/jobs/{id}/thumbnail` | `printers:read` | largest embedded thumbnail (PNG) |
+| GET | `/jobs/{id}/timelapse/frames` | `camera:read` | timelapse frames: `{n, at, url}` each, plus `expected` and `tar_url` |
+| GET | `/jobs/{id}/timelapse/frames/{n}` | `camera:read` | frame n (1-based), JPEG |
+| GET | `/jobs/{id}/timelapse.tar` | `camera:read` | all frames as an uncompressed tar (`00001.jpg`, ...), streamed |
+| DELETE | `/jobs/{id}/timelapse` | `jobs:write` | delete the frames (409 while the job runs) |
 | GET | `/cameras` | `camera:read` | cameras and their printer |
 | GET | `/cameras/{id}/snapshot` | `camera:read` | one JPEG |
 | GET | `/cameras/{id}/stream` | `camera:read` | MJPEG, `?fps=` throttle (default 5, max native) |
@@ -184,6 +207,7 @@ data: {"job_id":"j_01JF...","printer":"ender5","from":"queued","to":"printing","
 | `printer.readiness` | readiness change (who, filament, nozzle) |
 | `printer.console` | printer output that is not protocol traffic (`data.line`): replies to `POST /printers/{id}/gcode` such as M503, `echo:` messages, Klipper G-code responses |
 | `job.created`, `job.state`, `job.progress` | job lifecycle; progress at most every 5 s or 1 % |
+| `job.timelapse_frame` | a timelapse frame was saved: `data.job_id`, `data.n`, `data.frame_at` |
 | `queue.changed` | reorder / hold / release / queue pause |
 
 A `: ping` comment line is sent every 15 s so proxies keep the stream open.

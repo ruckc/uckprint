@@ -1,6 +1,7 @@
 //! A simulated klippy API server on an in-memory pipe (`klipper_socket = "sim"`), for development and tests.
 //! Implements the subset uckprint uses: info, objects/subscribe, gcode/script (SDCARD_PRINT_FILE, PAUSE, RESUME,
-//! CANCEL_PRINT, heater commands), emergency_stop and gcode/firmware_restart.
+//! CANCEL_PRINT, heater commands, M118, the TIMELAPSE_FRAME macro's output and dwell), objects/list, emergency_stop
+//! and gcode/firmware_restart.
 use std::{path::PathBuf, time::Duration};
 
 use serde_json::{Value, json};
@@ -37,6 +38,8 @@ struct State {
     /// Console output waiting to be sent (gcode/subscribe_output).
     out: Vec<String>,
     output: bool,
+    /// The print waits until then (the TIMELAPSE_FRAME macro's dwell).
+    dwell_until: Option<tokio::time::Instant>,
 }
 
 impl State {
@@ -126,6 +129,7 @@ impl State {
                 self.print_state = "cancelled";
             }
             "M112" => self.shutdown("Shutdown due to M112 command"),
+            "TIMELAPSE_FRAME" => self.out.push(crate::timelapse::MARKER.into()),
             "M118" => self.out.push(format!("// {}", line.split_once(' ').map(|x| x.1).unwrap_or(""))),
             _ => self.set_heater(line),
         }
@@ -146,6 +150,9 @@ impl State {
         if self.print_state != "printing" {
             return false;
         }
+        if self.dwell_until.is_some_and(|t| tokio::time::Instant::now() < t) {
+            return false;
+        }
         let Some(p) = self.print.as_mut() else { return false };
         if p.next >= p.lines.len() {
             self.print = None;
@@ -155,6 +162,10 @@ impl State {
         let line = p.lines[p.next].clone();
         p.next += 1;
         if let Some(cmd) = crate::gcode::command_of(&line) {
+            if crate::gcode::code_of(cmd) == "TIMELAPSE_FRAME" {
+                self.out.push(crate::timelapse::MARKER.into());
+                self.dwell_until = Some(tokio::time::Instant::now() + Duration::from_millis(400));
+            }
             self.set_heater(cmd);
         }
         true
@@ -191,6 +202,7 @@ async fn run(dev: DuplexStream, opts: SimOptions) -> std::io::Result<()> {
         subscribed: false,
         out: Vec::new(),
         output: false,
+        dwell_until: None,
     };
     let started = tokio::time::Instant::now();
     let mut restart_at: Option<tokio::time::Instant> = None;
@@ -227,6 +239,9 @@ async fn run(dev: DuplexStream, opts: SimOptions) -> std::io::Result<()> {
                             Err(m) => json!({"id": id, "error": {"error": "WebRequestError", "message": m}}),
                         }
                     }
+                    "objects/list" => json!({"id": id, "result": {"objects": [
+                        "webhooks", "print_stats", "virtual_sdcard", "extruder", "heater_bed", "gcode_macro TIMELAPSE_FRAME",
+                    ]}}),
                     "gcode/subscribe_output" => {
                         st.output = true;
                         json!({"id": id, "result": {}})
@@ -264,6 +279,11 @@ async fn run(dev: DuplexStream, opts: SimOptions) -> std::io::Result<()> {
                 }
                 if st.step() {
                     st.duration += step.as_secs_f64();
+                }
+                for line in std::mem::take(&mut st.out) {
+                    if st.output {
+                        send(&mut w, json!({"params": {"response": line}, "uckprint": "output"})).await?;
+                    }
                 }
             }
             _ = report.tick() => {

@@ -26,7 +26,7 @@ use crate::{
     gcode,
     model::*,
     printer::{ActErr, Cmd, Control, JobAction, PrinterHandle},
-    queue,
+    queue, timelapse,
 };
 
 #[derive(Clone)]
@@ -54,6 +54,10 @@ pub fn router(st: AppState) -> Router {
         .route("/jobs/{id}/reprint", post(reprint_job))
         .route("/jobs/{id}/gcode", get(job_gcode))
         .route("/jobs/{id}/thumbnail", get(job_thumbnail))
+        .route("/jobs/{id}/timelapse", axum::routing::delete(delete_timelapse))
+        .route("/jobs/{id}/timelapse/frames", get(timelapse_frames))
+        .route("/jobs/{id}/timelapse/frames/{n}", get(timelapse_frame))
+        .route("/jobs/{id}/timelapse.tar", get(timelapse_tar))
         .route("/cameras", get(list_cameras))
         .route("/cameras/{id}/snapshot", get(camera_snapshot))
         .route("/cameras/{id}/stream", get(camera_stream))
@@ -195,6 +199,12 @@ fn gate(st: &AppState, id: &str) -> R<queue::Gate> {
 type QueueInfo = BTreeMap<String, (Option<i64>, Option<String>)>;
 
 fn decorate(st: &AppState, jobs: &mut [Job]) -> R<()> {
+    for j in jobs.iter_mut().filter(|j| timelapse::is_timelapse(j)) {
+        j.timelapse = Some(TimelapseInfo {
+            frames: timelapse::frames(&st.core.cfg.data_dir, &j.id).len() as u32,
+            url: format!("/api/v1/jobs/{}/timelapse/frames", j.id),
+        });
+    }
     for j in jobs.iter_mut().filter(|j| j.state.is_running()) {
         if let Some(h) = st.printers.get(&j.printer) {
             let live = h.live.borrow();
@@ -803,6 +813,9 @@ async fn submit_job(State(st): State<AppState>, p: Principal, headers: HeaderMap
         return Err(ApiError::new(422, "invalid_gcode", "the file contains no G-code commands"));
     }
     let pcfg = core.cfg.printer(&sub.printer).unwrap();
+    if a.metadata.timelapse_frames.is_some() {
+        check_timelapse(&st, &sub.printer)?;
+    }
     let parsed = &a.metadata;
     if let Some(model) = &parsed.sliced_for
         && !pcfg.sliced_for.is_empty()
@@ -894,6 +907,7 @@ async fn submit_job(State(st): State<AppState>, p: Principal, headers: HeaderMap
     let mut metadata = sub.metadata.clone().or(a.metadata.clone());
     // What uckprint measured, not what the client claims.
     metadata.work_bounds_mm = a.metadata.work_bounds_mm;
+    metadata.timelapse_frames = a.metadata.timelapse_frames;
     let new = NewJob {
         id: id.clone(),
         printer: sub.printer.clone(),
@@ -1116,6 +1130,7 @@ async fn delete_job(State(st): State<AppState>, p: Principal, Path(id): Path<Str
         return Err(ApiError::new(409, "conflict", "cancel the running job first"));
     }
     st.core.db.delete_job(&id)?;
+    let _ = tokio::fs::remove_dir_all(timelapse::dir(&st.core.cfg.data_dir, &id)).await;
     for rel in [Some(job.file_path.clone()), job.preview_path.clone()].into_iter().flatten() {
         if st.core.db.file_refs(&rel)? == 0 {
             let _ = tokio::fs::remove_file(st.core.data_path(&rel)).await;
@@ -1199,6 +1214,115 @@ async fn job_thumbnail(State(st): State<AppState>, p: Principal, Path(id): Path<
     let data = tokio::fs::read(st.core.data_path(&rel)).await.map_err(|_| ApiError::not_found("preview"))?;
     let ct = if rel.ends_with(".png") { "image/png" } else { "image/jpeg" };
     Ok(([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "private, max-age=86400")], data).into_response())
+}
+
+// ---- timelapse ----------------------------------------------------------------------------------
+
+/// 422 unless `printer_id` can take a G-code file that calls TIMELAPSE_FRAME: a Klipper printer whose config
+/// defines the macro (an unknown command would stop the print), filmed by a camera.
+fn check_timelapse(st: &AppState, printer_id: &str) -> R<()> {
+    let cfg = st.core.cfg.printer(printer_id).ok_or_else(|| ApiError::invalid("unknown printer"))?;
+    let refuse = |why: String| Err(ApiError::new(422, "unsupported_command", why));
+    if cfg.driver != crate::config::Driver::Klipper {
+        return refuse(format!("the G-code calls TIMELAPSE_FRAME, a Klipper macro; {} runs Marlin", cfg.name));
+    }
+    if timelapse::camera_for(&st.cameras, printer_id).is_none() {
+        return refuse(format!("the G-code calls TIMELAPSE_FRAME, but no camera films {}", cfg.name));
+    }
+    let known =
+        st.printers.get(printer_id).and_then(|h| h.live.borrow().capabilities.get(timelapse::CAPABILITY).copied());
+    if known == Some(false) {
+        return refuse(format!(
+            "the G-code calls TIMELAPSE_FRAME, but {}'s Klipper config has no such macro",
+            cfg.name
+        ));
+    }
+    Ok(())
+}
+
+fn timelapse_job(st: &AppState, id: &str) -> R<Job> {
+    let job = st.core.db.job(id)?.ok_or_else(|| ApiError::not_found("job"))?;
+    if !timelapse::is_timelapse(&job) {
+        return Err(ApiError::not_found("timelapse"));
+    }
+    Ok(job)
+}
+
+fn frame_time(p: &std::path::Path) -> (u64, String) {
+    let t = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let secs = t.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+    let at = t
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_default();
+    (secs, at)
+}
+
+async fn timelapse_frames(State(st): State<AppState>, p: Principal, Path(id): Path<String>) -> R<Json<Value>> {
+    p.require("camera:read")?;
+    let job = timelapse_job(&st, &id)?;
+    let frames: Vec<Value> = timelapse::frames(&st.core.cfg.data_dir, &job.id)
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let n = i + 1;
+            json!({"n": n, "at": frame_time(f).1, "url": format!("/api/v1/jobs/{id}/timelapse/frames/{n}")})
+        })
+        .collect();
+    Ok(Json(json!({
+        "job_id": job.id,
+        "state": job.state,
+        "expected": job.metadata.timelapse_frames,
+        "frames": frames,
+        "tar_url": format!("/api/v1/jobs/{id}/timelapse.tar"),
+    })))
+}
+
+async fn timelapse_frame(
+    State(st): State<AppState>,
+    p: Principal,
+    Path((id, n)): Path<(String, usize)>,
+) -> R<Response> {
+    p.require("camera:read")?;
+    let job = timelapse_job(&st, &id)?;
+    let frames = timelapse::frames(&st.core.cfg.data_dir, &job.id);
+    let f = n.checked_sub(1).and_then(|i| frames.get(i)).ok_or_else(|| ApiError::not_found("frame"))?;
+    let data = tokio::fs::read(f).await.map_err(|_| ApiError::not_found("frame"))?;
+    Ok(([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "private, max-age=86400")], data)
+        .into_response())
+}
+
+/// All frames as an uncompressed tar (`00001.jpg`, `00002.jpg`, ...), streamed one frame at a time.
+async fn timelapse_tar(State(st): State<AppState>, p: Principal, Path(id): Path<String>) -> R<Response> {
+    p.require("camera:read")?;
+    let job = timelapse_job(&st, &id)?;
+    let frames = timelapse::frames(&st.core.cfg.data_dir, &job.id);
+    let stream = async_stream::stream! {
+        for f in frames {
+            let Ok(data) = tokio::fs::read(&f).await else { continue };
+            let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            yield Ok::<_, Infallible>(timelapse::tar_member(&name, &data, frame_time(&f).0));
+        }
+        yield Ok(timelapse::tar_end());
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/x-tar".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{id}-timelapse.tar\"")),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response())
+}
+
+/// Free the frames once the client has stored its video. Refused while the job runs.
+async fn delete_timelapse(State(st): State<AppState>, p: Principal, Path(id): Path<String>) -> R<StatusCode> {
+    p.require("jobs:write")?;
+    let job = timelapse_job(&st, &id)?;
+    if job.state.is_running() {
+        return Err(ApiError::new(409, "conflict", "the job is still running"));
+    }
+    let _ = tokio::fs::remove_dir_all(timelapse::dir(&st.core.cfg.data_dir, &id)).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---- cameras ------------------------------------------------------------------------------------

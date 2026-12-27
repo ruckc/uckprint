@@ -13,6 +13,7 @@ pub mod model;
 pub mod printer;
 pub mod queue;
 pub mod sim;
+pub mod timelapse;
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -33,7 +34,7 @@ pub const SCOPES: &[&str] =
 
 /// Open the database, prepare the data directory and start printers and cameras.
 pub fn start(cfg: config::Config) -> anyhow::Result<api::AppState> {
-    for d in ["files", "previews", "tmp"] {
+    for d in ["files", "previews", "tmp", "timelapse"] {
         std::fs::create_dir_all(cfg.data_dir.join(d))?;
     }
     // stale partial uploads
@@ -53,7 +54,9 @@ pub fn start_with_db(cfg: config::Config, db: db::Db) -> anyhow::Result<api::App
         core.cfg.printers.iter().map(|p| (p.id.clone(), spawn_printer(core.clone(), p.clone()))).collect();
     let cameras: BTreeMap<_, _> =
         core.cfg.cameras.iter().map(|c| (c.id.clone(), camera::Camera::new(c.clone()))).collect();
-    Ok(api::AppState { core, printers: Arc::new(printers), cameras: Arc::new(cameras) })
+    let cameras = Arc::new(cameras);
+    timelapse::spawn(core.clone(), cameras.clone());
+    Ok(api::AppState { core, printers: Arc::new(printers), cameras })
 }
 
 /// Create a token; returns the secret (shown once).

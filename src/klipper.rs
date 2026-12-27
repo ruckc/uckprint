@@ -45,6 +45,7 @@ enum Pending {
     Start(String),
     Action(&'static str),
     Console,
+    Objects,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -427,6 +428,7 @@ impl KActor {
                 info!(printer = %self.cfg.id, firmware = ?self.live.firmware_name, "klipper ready");
                 let params = json!({"response_template": {"uckprint": "output"}});
                 self.request("gcode/subscribe_output", params, Pending::Console).await;
+                self.request("objects/list", json!({}), Pending::Objects).await;
                 self.after_status().await;
             }
             Pending::Start(job_id) => match err {
@@ -449,6 +451,12 @@ impl KActor {
                 if let Some(e) = err {
                     debug!(printer = %self.cfg.id, "console command failed: {e}");
                 }
+            }
+            Pending::Objects => {
+                let has = result["objects"].as_array().is_some_and(|v| {
+                    v.iter().filter_map(Value::as_str).any(|o| o.eq_ignore_ascii_case("gcode_macro TIMELAPSE_FRAME"))
+                });
+                self.live.capabilities.insert(crate::timelapse::CAPABILITY.into(), has);
             }
         }
     }
@@ -666,6 +674,15 @@ impl KActor {
         let pid = self.cfg.id.clone();
         let live = self.live.clone();
         let Some(job) = core.claim_next(&pid, |paused| live.gate(paused)) else { return };
+        if crate::timelapse::is_timelapse(&job)
+            && self.live.capabilities.get(crate::timelapse::CAPABILITY) != Some(&true)
+        {
+            core.fail_start(
+                &job.id,
+                "the G-code calls TIMELAPSE_FRAME, but this printer's Klipper config has no such macro",
+            );
+            return;
+        }
         let src = core.data_path(&job.file_path);
         let file_name = format!("uckprint-{}.gcode", job.id);
         let dest = self.gcode_dir.join(&file_name);

@@ -427,6 +427,73 @@ paths:
             image/jpeg: {}
         "404": {$ref: "#/components/responses/Problem"}
 
+  /jobs/{job_id}/timelapse:
+    parameters: [{$ref: "#/components/parameters/JobId"}]
+    delete:
+      tags: [jobs]
+      summary: Delete the timelapse frames (once the client has stored its video)
+      x-scope: jobs:write
+      responses:
+        "204": {description: Deleted}
+        "404": {$ref: "#/components/responses/Problem"}
+        "409": {$ref: "#/components/responses/Problem"}
+
+  /jobs/{job_id}/timelapse/frames:
+    parameters: [{$ref: "#/components/parameters/JobId"}]
+    get:
+      tags: [jobs]
+      summary: Timelapse frames captured so far (404 when the job is not a timelapse job)
+      x-scope: camera:read
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  job_id: {type: string}
+                  state: {type: string}
+                  expected: {type: [integer, "null"], description: "TIMELAPSE_FRAME calls in the G-code"}
+                  tar_url: {type: string}
+                  frames:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        n: {type: integer, description: 1-based}
+                        at: {type: string, format: date-time}
+                        url: {type: string}
+        "404": {$ref: "#/components/responses/Problem"}
+
+  /jobs/{job_id}/timelapse/frames/{n}:
+    parameters:
+      - {$ref: "#/components/parameters/JobId"}
+      - {name: n, in: path, required: true, schema: {type: integer, minimum: 1}}
+    get:
+      tags: [jobs]
+      summary: One timelapse frame
+      x-scope: camera:read
+      responses:
+        "200":
+          description: OK
+          content:
+            image/jpeg: {}
+        "404": {$ref: "#/components/responses/Problem"}
+
+  /jobs/{job_id}/timelapse.tar:
+    parameters: [{$ref: "#/components/parameters/JobId"}]
+    get:
+      tags: [jobs]
+      summary: All timelapse frames as an uncompressed tar (00001.jpg, 00002.jpg, ...)
+      x-scope: camera:read
+      responses:
+        "200":
+          description: OK
+          content:
+            application/x-tar: {}
+        "404": {$ref: "#/components/responses/Problem"}
+
   /cameras:
     get:
       tags: [cameras]
@@ -530,7 +597,8 @@ components:
         code:
           type: string
           enum: [unauthorized, forbidden, not_found, invalid_request, invalid_gcode, requirements_mismatch,
-                 out_of_bounds, unsupported_tool, printer_not_ready, printer_busy, printer_offline, conflict, too_large,
+                 out_of_bounds, unsupported_tool, unsupported_command,
+                 printer_not_ready, printer_busy, printer_offline, conflict, too_large,
                  camera_unavailable, gone, internal]
         blocked_reason:
           $ref: "#/components/schemas/BlockedReason"
@@ -715,6 +783,11 @@ components:
           description: |
             Laser/CNC: [x_min, y_min, x_max, y_max] of moves made while the output is on, as measured by uckprint,
             in the job's own coordinates (relative to the work origin set on the machine).
+        timelapse_frames:
+          type: integer
+          description: |
+            TIMELAPSE_FRAME calls counted in the file (always measured by uckprint): a layer-parked timelapse job.
+            Refused with 422 unsupported_command on printers that cannot run the macro.
 
     Job:
       type: object
@@ -752,6 +825,12 @@ components:
         end_reason: {type: [string, "null"], description: "Cancel reason given by the caller, or the failure cause"}
         reprint_of: {type: [string, "null"], description: Source job id when created by /reprint}
         has_preview: {type: boolean}
+        timelapse:
+          type: [object, "null"]
+          description: Timelapse jobs (metadata.timelapse_frames) only
+          properties:
+            frames: {type: integer, description: Frames saved so far}
+            url: {type: string, description: "/api/v1/jobs/{id}/timelapse/frames"}
         updated_at: {type: string, format: date-time}
         created_by: {type: string, description: "Token name, plus actor if given"}
         created_at: {type: string, format: date-time}
@@ -845,7 +924,7 @@ components:
     EventType:
       type: string
       enum: [printer.state, printer.status, printer.readiness, printer.owner, printer.toolhead, printer.enclosure, printer.console,
-             job.created, job.state, job.progress,
+             job.created, job.state, job.progress, job.timelapse_frame,
              queue.changed, resync]
 
     Event:
@@ -862,3 +941,5 @@ components:
         readiness: {$ref: "#/components/schemas/Readiness"}
         progress: {type: object}
         line: {type: string, description: "printer.console: one line of printer output"}
+        n: {type: integer, description: "job.timelapse_frame: frame number (1-based)"}
+        frame_at: {type: string, format: date-time, description: "job.timelapse_frame: when the camera took the frame"}

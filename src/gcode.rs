@@ -198,6 +198,7 @@ pub fn analyze(reader: impl BufRead) -> std::io::Result<Analysis> {
         let Some(cmd) = command_of(t) else { continue };
         a.command_lines += 1;
         match code_of(cmd).as_str() {
+            "TIMELAPSE_FRAME" => *m.timelapse_frames.get_or_insert(0) += 1,
             "G90" => abs_xyz = true,
             "G91" => abs_xyz = false,
             "M3" | "M4" => {

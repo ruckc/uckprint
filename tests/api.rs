@@ -86,6 +86,13 @@ name = "Test camera"
 printer = "ender5"
 source = { type = "test" }
 max_fps = 10
+
+[[cameras]]
+id = "k5cam"
+name = "Test camera on the Klipper printer"
+printer = "k5"
+source = { type = "test" }
+max_fps = 10
 "#;
 
 async fn server() -> Server {
@@ -865,4 +872,67 @@ async fn printer_controls() {
             assert!(st.is_client_error() && st != 409, "{printer} {body}: {st} {e}");
         }
     }
+}
+
+#[tokio::test]
+async fn timelapse_frames() {
+    let s = server().await;
+    s.wait_connected("k5").await;
+    // the macro is detected when Klipper becomes ready
+    for _ in 0..50 {
+        if s.get("/printers/k5").await["firmware"]["capabilities"]["timelapse_macro"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let g = gcode(MODEL, 60, 100.0).replace(";LAYER_CHANGE\n", ";LAYER_CHANGE\nTIMELAPSE_FRAME\n");
+
+    // Marlin printers have no such macro: an unknown command would stop the print
+    let (st, e) = s.submit(job_json("ender5"), g.clone(), None).await;
+    assert_eq!(st, 422, "{e}");
+    assert_eq!(e["code"], "unsupported_command");
+
+    let (st, job) = s.submit(job_json("k5"), g, None).await;
+    assert_eq!(st, 201, "{job}");
+    assert_eq!(job["metadata"]["timelapse_frames"], 6);
+    assert_eq!(job["timelapse"]["frames"], 0);
+    let id = job["id"].as_str().unwrap().to_string();
+    s.ready("k5", "pla", "0.4").await;
+    s.wait_job(&id, "completed").await;
+    let mut frames = 0;
+    for _ in 0..50 {
+        frames = s.get(&format!("/jobs/{id}")).await["timelapse"]["frames"].as_u64().unwrap();
+        if frames == 6 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(frames, 6);
+    let list = s.get(&format!("/jobs/{id}/timelapse/frames")).await;
+    assert_eq!(list["frames"].as_array().unwrap().len(), 6);
+    assert_eq!(list["frames"][0]["url"], format!("/api/v1/jobs/{id}/timelapse/frames/1"));
+
+    let r = s.c().get(s.url(&format!("/jobs/{id}/timelapse/frames/6"))).bearer_auth(&s.admin).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(&r.bytes().await.unwrap()[..2], &[0xFF, 0xD8]);
+    let r = s.c().get(s.url(&format!("/jobs/{id}/timelapse/frames/7"))).bearer_auth(&s.admin).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+
+    let r = s.c().get(s.url(&format!("/jobs/{id}/timelapse.tar"))).bearer_auth(&s.admin).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "application/x-tar");
+    let tar = r.bytes().await.unwrap();
+    assert_eq!(tar.len() % 512, 0);
+    assert_eq!(&tar[..9], b"00001.jpg");
+    assert_eq!(&tar[257..263], b"ustar\0");
+
+    let (st, _) = s.send(reqwest::Method::DELETE, &format!("/jobs/{id}/timelapse"), json!({})).await;
+    assert_eq!(st, 204);
+    assert_eq!(s.get(&format!("/jobs/{id}")).await["timelapse"]["frames"], 0);
+
+    // jobs without TIMELAPSE_FRAME have no timelapse
+    let (_, plain) = s.submit(job_json("k5"), gcode(MODEL, 20, 100.0), Some("plain")).await;
+    assert!(plain["timelapse"].is_null(), "{plain}");
+    let r = s.c().get(s.url(&format!("/jobs/{}/timelapse/frames", plain["id"].as_str().unwrap())));
+    assert_eq!(r.bearer_auth(&s.admin).send().await.unwrap().status(), 404);
 }
