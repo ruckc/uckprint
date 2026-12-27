@@ -936,3 +936,48 @@ async fn timelapse_frames() {
     let r = s.c().get(s.url(&format!("/jobs/{}/timelapse/frames", plain["id"].as_str().unwrap())));
     assert_eq!(r.bearer_auth(&s.admin).send().await.unwrap().status(), 404);
 }
+
+#[tokio::test]
+async fn case_light() {
+    let s = server().await;
+    s.wait_connected("k5").await;
+    s.wait_connected("ender5").await;
+    for _ in 0..50 {
+        if s.get("/printers/k5").await["firmware"]["capabilities"]["light"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let s = &s;
+    let act = |body: Value| async move { s.send(reqwest::Method::POST, "/printers/k5/actions", body).await };
+    let (st, e) = act(json!({"action": "light", "on": true, "brightness": 0.5, "color": "#ff8000"})).await;
+    assert_eq!(st, 202, "{e}");
+    let mut light = Value::Null;
+    for _ in 0..30 {
+        light = s.get("/printers/k5").await["light"].clone();
+        if light["on"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(light["color"], "#ff8000", "{light}");
+    assert_eq!(light["brightness"], 0.5);
+    let (st, _) = act(json!({"action": "light", "on": false})).await;
+    assert_eq!(st, 202);
+    for _ in 0..30 {
+        light = s.get("/printers/k5").await["light"].clone();
+        if light["on"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(light["on"], false);
+    let (st, _) = act(json!({"action": "light", "on": true, "color": "orange"})).await;
+    assert_eq!(st, 422);
+    // a printer without a case light
+    let (st, e) =
+        s.send(reqwest::Method::POST, "/printers/ender5/actions", json!({"action": "light", "on": true})).await;
+    assert_eq!(st, 422, "{e}");
+    assert_eq!(e["code"], "unsupported_command");
+    assert!(s.get("/printers/ender5").await["light"].is_null());
+}

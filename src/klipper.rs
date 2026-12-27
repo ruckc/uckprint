@@ -31,8 +31,11 @@ use crate::{
 const ETX: u8 = 0x03;
 
 /// Objects uckprint subscribes to (all fields).
-const OBJECTS: [&str; 7] =
-    ["webhooks", "print_stats", "virtual_sdcard", "pause_resume", "extruder", "heater_bed", "gcode_move"];
+/// The case light: `[neopixel case_light]` (or any LED section named case_light) in printer.cfg.
+pub const LIGHT_OBJECT: &str = "neopixel case_light";
+// Objects a config does not have are left out of the reply, so the case light can be listed unconditionally.
+const OBJECTS: [&str; 8] =
+    ["webhooks", "print_stats", "virtual_sdcard", "pause_resume", "extruder", "heater_bed", "gcode_move", LIGHT_OBJECT];
 
 fn conflict(code: &'static str, detail: impl Into<String>) -> ActErr {
     ActErr { status: 409, code, detail: detail.into() }
@@ -89,6 +92,7 @@ struct Status {
     progress: f64,
     file_position: u64,
     z: Option<f64>,
+    light: Option<[f64; 3]>,
     extruder: (f64, f64),
     bed: (f64, f64),
 }
@@ -128,6 +132,10 @@ impl Status {
             if let Some(x) = v["file_position"].as_u64() {
                 self.file_position = x;
             }
+        }
+        if let Some(c) = s.get(LIGHT_OBJECT).and_then(|l| l["color_data"].get(0)).and_then(Value::as_array) {
+            let ch = |i: usize| c.get(i).and_then(Value::as_f64).unwrap_or(0.0);
+            self.light = Some([ch(0), ch(1), ch(2)]);
         }
         if let Some(z) = s.get("gcode_move").and_then(|g| g["gcode_position"].get(2)).and_then(Value::as_f64) {
             self.z = Some(z);
@@ -193,6 +201,7 @@ pub fn spawn(core: Arc<Core>, cfg: PrinterConfig) -> PrinterHandle {
         progress: None,
         toolhead: None,
         door_open: None,
+        light: None,
     };
     let (live_tx, live_rx) = watch::channel(live.clone());
     let gcode_dir = cfg.gcode_dir(&core.cfg.data_dir);
@@ -457,6 +466,10 @@ impl KActor {
                     v.iter().filter_map(Value::as_str).any(|o| o.eq_ignore_ascii_case("gcode_macro TIMELAPSE_FRAME"))
                 });
                 self.live.capabilities.insert(crate::timelapse::CAPABILITY.into(), has);
+                let light = result["objects"]
+                    .as_array()
+                    .is_some_and(|v| v.iter().filter_map(Value::as_str).any(|o| o == LIGHT_OBJECT));
+                self.live.capabilities.insert("light".into(), light);
             }
         }
     }
@@ -492,6 +505,7 @@ impl KActor {
         if ready && s.webhooks_state == "ready" {
             self.live.heaters.insert("tool0".into(), HeaterStatus { actual: s.extruder.0, target: Some(s.extruder.1) });
             self.live.heaters.insert("bed".into(), HeaterStatus { actual: s.bed.0, target: Some(s.bed.1) });
+            self.live.light = s.light;
         }
         if matches!(s.webhooks_state.as_str(), "shutdown" | "error") {
             let msg = format!("Klipper {}: {}", s.webhooks_state, s.webhooks_message.trim());
@@ -862,6 +876,10 @@ impl KActor {
             Cmd::Control { control, reply } => {
                 let r = self.require_ready(control.allowed_while_printing()).map(|_| match control {
                     Control::Cooldown => vec!["TURN_OFF_HEATERS".into()],
+                    Control::Light { r, g, b } => {
+                        let c = |v: f64| v.clamp(0.0, 1.0);
+                        vec![format!("SET_LED LED=case_light RED={:.3} GREEN={:.3} BLUE={:.3}", c(r), c(g), c(b))]
+                    }
                     c => c.gcode(),
                 });
                 self.reply(reply, r).await;

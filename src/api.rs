@@ -275,6 +275,12 @@ fn printer_json(st: &AppState, id: &str) -> R<Value> {
         "tools": tools,
         "toolhead": live.toolhead,
         "enclosure": cfg.enclosure.then(|| json!({ "door_open": live.door_open })),
+        "light": live.light.map(|[r, g, b]| {
+            let hex = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let level = r.max(g).max(b);
+            let n = |v: f64| if level > 0.0 { v / level } else { 1.0 };
+            json!({"on": level > 0.0, "brightness": level, "color": format!("#{:02x}{:02x}{:02x}", hex(n(r)), hex(n(g)), hex(n(b)))})
+        }),
         "connection": live.connection,
         "state": live.state,
         "error": live.error,
@@ -448,6 +454,13 @@ enum PrinterActionBody {
         speed: f64,
     },
     MotorsOff,
+    /// Case light (printers reporting `firmware.capabilities.light`): on/off, brightness 0-1 (default 1), colour
+    /// `#rrggbb` (default white).
+    Light {
+        on: bool,
+        brightness: Option<f64>,
+        color: Option<String>,
+    },
     EmergencyStop,
     /// Close the port and leave the printer to another host (OctoPrint) until `claim`. Persists across restarts.
     Release,
@@ -526,6 +539,22 @@ async fn printer_action(
             h.call(|reply| Cmd::Control { control: Control::Fan(speed), reply }).await?
         }
         PrinterActionBody::MotorsOff => h.call(|reply| Cmd::Control { control: Control::MotorsOff, reply }).await?,
+        PrinterActionBody::Light { on, brightness, color } => {
+            if h.live.borrow().capabilities.get("light") != Some(&true) {
+                return Err(ApiError::new(422, "unsupported_command", format!("{id} has no case light")));
+            }
+            let level = brightness.unwrap_or(1.0);
+            if !(0.0..=1.0).contains(&level) {
+                return Err(ApiError::invalid("brightness must be between 0.0 and 1.0"));
+            }
+            let [r, g, b] = match color.as_deref() {
+                None => [1.0; 3],
+                Some(c) => parse_color(c).ok_or_else(|| ApiError::invalid("color must be #rrggbb"))?,
+            };
+            let k = if on { level } else { 0.0 };
+            let control = Control::Light { r: r * k, g: g * k, b: b * k };
+            h.call(|reply| Cmd::Control { control, reply }).await?
+        }
         b @ (PrinterActionBody::Release | PrinterActionBody::Claim) => {
             let release = matches!(b, PrinterActionBody::Release);
             st.core
@@ -534,6 +563,16 @@ async fn printer_action(
         }
     }
     Ok(StatusCode::ACCEPTED)
+}
+
+/// `#rrggbb` as channels 0.0-1.0.
+fn parse_color(s: &str) -> Option<[f64; 3]> {
+    let h = s.strip_prefix('#')?;
+    if h.len() != 6 {
+        return None;
+    }
+    let ch = |i: usize| u8::from_str_radix(h.get(i..i + 2)?, 16).ok().map(|v| v as f64 / 255.0);
+    Some([ch(0)?, ch(2)?, ch(4)?])
 }
 
 #[derive(Deserialize)]

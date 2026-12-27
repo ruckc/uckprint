@@ -40,6 +40,8 @@ struct State {
     output: bool,
     /// The print waits until then (the TIMELAPSE_FRAME macro's dwell).
     dwell_until: Option<tokio::time::Instant>,
+    /// `[neopixel case_light]` colour.
+    light: [f64; 3],
 }
 
 impl State {
@@ -63,6 +65,7 @@ impl State {
             "extruder": {"temperature": self.extruder.0, "target": self.extruder.1, "power": 0.0},
             "heater_bed": {"temperature": self.bed.0, "target": self.bed.1, "power": 0.0},
             "gcode_move": {"gcode_position": [0.0, 0.0, self.z, 0.0]},
+            "neopixel case_light": {"color_data": [[self.light[0], self.light[1], self.light[2], 0.0]]},
         })
     }
 
@@ -129,6 +132,12 @@ impl State {
                 self.print_state = "cancelled";
             }
             "M112" => self.shutdown("Shutdown due to M112 command"),
+            "SET_LED" => {
+                let word = |k: &str| {
+                    line.split_whitespace().find_map(|w| w.strip_prefix(k)).and_then(|v| v.parse::<f64>().ok())
+                };
+                self.light = [word("RED=").unwrap_or(0.0), word("GREEN=").unwrap_or(0.0), word("BLUE=").unwrap_or(0.0)];
+            }
             "TIMELAPSE_FRAME" => self.out.push(crate::timelapse::MARKER.into()),
             "M118" => self.out.push(format!("// {}", line.split_once(' ').map(|x| x.1).unwrap_or(""))),
             _ => self.set_heater(line),
@@ -203,6 +212,7 @@ async fn run(dev: DuplexStream, opts: SimOptions) -> std::io::Result<()> {
         out: Vec::new(),
         output: false,
         dwell_until: None,
+        light: [0.0; 3],
     };
     let started = tokio::time::Instant::now();
     let mut restart_at: Option<tokio::time::Instant> = None;
@@ -240,7 +250,7 @@ async fn run(dev: DuplexStream, opts: SimOptions) -> std::io::Result<()> {
                         }
                     }
                     "objects/list" => json!({"id": id, "result": {"objects": [
-                        "webhooks", "print_stats", "virtual_sdcard", "extruder", "heater_bed", "gcode_macro TIMELAPSE_FRAME",
+                        "webhooks", "print_stats", "virtual_sdcard", "extruder", "heater_bed", "gcode_macro TIMELAPSE_FRAME", "neopixel case_light",
                     ]}}),
                     "gcode/subscribe_output" => {
                         st.output = true;

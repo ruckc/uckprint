@@ -46,6 +46,8 @@ pub struct Live {
     pub toolhead: Option<Toolhead>,
     /// Enclosure door state (`enclosure`); None until known.
     pub door_open: Option<bool>,
+    /// Case light colour `[r, g, b]` (0.0-1.0), when the printer has one (Klipper `case_light`).
+    pub light: Option<[f64; 3]>,
 }
 
 impl Live {
@@ -97,12 +99,18 @@ pub enum Control {
     /// Part-cooling fan, 0.0 to 1.0.
     Fan(f64),
     MotorsOff,
+    /// Case light colour, each channel 0.0 to 1.0 (all 0: off). Klipper: the `case_light` LED; Marlin: M150.
+    Light {
+        r: f64,
+        g: f64,
+        b: f64,
+    },
 }
 
 impl Control {
     /// Adjustments that are safe during a print (temperatures, fan); motion is refused then.
     pub fn allowed_while_printing(&self) -> bool {
-        matches!(self, Control::SetTemperature { .. } | Control::Cooldown | Control::Fan(_))
+        matches!(self, Control::SetTemperature { .. } | Control::Cooldown | Control::Fan(_) | Control::Light { .. })
     }
 
     /// The G-code for controls that are the same on Marlin and Klipper (all but cooldown).
@@ -134,6 +142,10 @@ impl Control {
             Control::Fan(s) if *s <= 0.0 => vec!["M107".into()],
             Control::Fan(s) => vec![format!("M106 S{}", (s.min(1.0) * 255.0).round())],
             Control::MotorsOff => vec!["M84".into()],
+            Control::Light { r, g, b } => {
+                let c = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round();
+                vec![format!("M150 R{} U{} B{}", c(*r), c(*g), c(*b))]
+            }
         }
     }
 }
@@ -297,6 +309,7 @@ pub fn spawn(core: Arc<Core>, cfg: PrinterConfig) -> PrinterHandle {
         progress: None,
         toolhead: None,
         door_open: None,
+        light: None,
     };
     let (live_tx, live_rx) = watch::channel(live.clone());
     let actor = Actor {
@@ -1115,6 +1128,8 @@ mod control_tests {
         assert_eq!(Control::Fan(0.0).gcode(), ["M107"]);
         assert_eq!(Control::Fan(1.0).gcode(), ["M106 S255"]);
         assert_eq!(Control::MotorsOff.gcode(), ["M84"]);
+        assert_eq!(Control::Light { r: 1.0, g: 0.5, b: 0.0 }.gcode(), ["M150 R255 U128 B0"]);
+        assert!(Control::Light { r: 0.0, g: 0.0, b: 0.0 }.allowed_while_printing());
         assert_eq!(Control::Home(vec!['x', 'y']).gcode(), ["G28 X Y"]);
         assert!(Control::Fan(0.3).allowed_while_printing());
         assert!(!mv.allowed_while_printing());

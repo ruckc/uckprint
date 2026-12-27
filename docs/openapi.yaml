@@ -673,6 +673,13 @@ components:
           description: Present when an enclosure is configured
           properties:
             door_open: {type: [boolean, "null"], description: "From M1010; null until known"}
+        light:
+          type: [object, "null"]
+          description: Case light state (Klipper `[neopixel case_light]`); null when the printer has none
+          properties:
+            on: {type: boolean}
+            brightness: {type: number, description: 0-1}
+            color: {type: string, description: "#rrggbb at full brightness"}
         connection:
           type: string
           enum: [disconnected, connecting, connected, error, released]
@@ -895,6 +902,14 @@ components:
           required: [action]
           description: Disable the stepper motors (the axes need homing again). Refused while printing.
           properties: {action: {const: motors_off}}
+        - type: object
+          required: [action, on]
+          description: Case light (allowed while printing). 422 unsupported_command unless firmware.capabilities.light is true.
+          properties:
+            action: {const: light}
+            on: {type: boolean}
+            brightness: {type: number, minimum: 0, maximum: 1, default: 1}
+            color: {type: string, pattern: "^#[0-9a-fA-F]{6}$", default: "#ffffff"}
         - type: object
           required: [action]
           properties: {action: {const: emergency_stop}}
