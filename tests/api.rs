@@ -747,9 +747,17 @@ async fn klipper_driver() {
     assert_eq!(st, 202);
     s.wait_job(&id, "printing").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let j = s.get(&format!("/jobs/{id}")).await;
+    let mut j = s.get(&format!("/jobs/{id}")).await;
     assert_eq!(j["state"], "printing", "a stale paused status must not flip it back: {j}");
-    assert!(j["progress"]["bytes_sent"].as_u64().unwrap() > sent);
+    // progress resumes (polled: a loaded CI runner can take longer than 300 ms)
+    for _ in 0..50 {
+        if j["progress"]["bytes_sent"].as_u64().unwrap() > sent {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        j = s.get(&format!("/jobs/{id}")).await;
+    }
+    assert!(j["progress"]["bytes_sent"].as_u64().unwrap() > sent, "{j}");
     let (st, _) = s
         .send(reqwest::Method::POST, &format!("/jobs/{id}/actions"), json!({"action": "cancel", "reason": "test"}))
         .await;
