@@ -438,9 +438,13 @@ impl Actor {
             Err(e) => {
                 self.live.connection = "error";
                 self.live.state = "offline";
-                self.live.error = Some(format!("cannot open {}: {e}", self.cfg.port));
+                let msg = format!("cannot open {}: {e}", self.cfg.port);
+                // Once per distinct failure (it retries every 10 s), so a missing port shows in the log.
+                if self.live.error.as_deref() != Some(msg.as_str()) {
+                    warn!(printer = %self.cfg.id, "{msg}; retrying every 10 s");
+                }
+                self.live.error = Some(msg);
                 self.next_connect = Instant::now() + Duration::from_secs(10);
-                debug!(printer = %self.cfg.id, "open failed: {e}");
             }
         }
     }
