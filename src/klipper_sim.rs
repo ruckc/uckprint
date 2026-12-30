@@ -171,6 +171,12 @@ impl State {
         let line = p.lines[p.next].clone();
         p.next += 1;
         if let Some(cmd) = crate::gcode::command_of(&line) {
+            if let Some(color) = crate::gcode::filament_swap(cmd) {
+                // the FILAMENT_SWAP macro: RESPOND, then PAUSE
+                self.out.push(format!("{} {}", crate::klipper::SWAP_MARKER, color.as_deref().unwrap_or("none")));
+                self.print_state = "paused";
+                return true;
+            }
             if crate::gcode::code_of(cmd) == "TIMELAPSE_FRAME" {
                 self.out.push(crate::timelapse::MARKER.into());
                 self.dwell_until = Some(tokio::time::Instant::now() + Duration::from_millis(400));
@@ -250,7 +256,7 @@ async fn run(dev: DuplexStream, opts: SimOptions) -> std::io::Result<()> {
                         }
                     }
                     "objects/list" => json!({"id": id, "result": {"objects": [
-                        "webhooks", "print_stats", "virtual_sdcard", "extruder", "heater_bed", "gcode_macro TIMELAPSE_FRAME", "neopixel case_light",
+                        "webhooks", "print_stats", "virtual_sdcard", "extruder", "heater_bed", "gcode_macro TIMELAPSE_FRAME", "neopixel case_light", "gcode_macro FILAMENT_SWAP", "gcode_macro M600",
                     ]}}),
                     "gcode/subscribe_output" => {
                         st.output = true;

@@ -182,6 +182,9 @@ pub struct GcodeMetadata {
     /// Number of `TIMELAPSE_FRAME` commands: a layer-parked timelapse job. Always taken from the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timelapse_frames: Option<u32>,
+    /// Filament swaps in the file (`FILAMENT_SWAP` or `M600` commands). Always taken from the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filament_swaps: Option<u32>,
 }
 
 impl GcodeMetadata {
@@ -318,6 +321,19 @@ pub struct Job {
     pub hold: bool,
     /// Timelapse jobs (`metadata.timelapse_frames`): frames captured so far. Null for other jobs.
     pub timelapse: Option<TimelapseInfo>,
+    /// Set while the job is paused at a filament swap in its G-code; null otherwise.
+    pub filament_swap: Option<FilamentSwap>,
+}
+
+/// A pause for a filament change requested by the job's own G-code (`FILAMENT_SWAP COLOR=...` or `M600`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FilamentSwap {
+    /// The `COLOR` given to `FILAMENT_SWAP`; null for `M600`.
+    pub color: Option<String>,
+    /// 1-based number of this swap within the job.
+    pub index: u32,
+    /// Swaps in the file (`metadata.filament_swaps`).
+    pub count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

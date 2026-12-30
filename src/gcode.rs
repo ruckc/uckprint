@@ -20,6 +20,8 @@ pub struct Analysis {
     pub tool_on_moves: u64,
     /// Spindle/laser commands (M3, M4) seen.
     pub spindle_commands: u64,
+    /// `M600` used (Klipper needs an `M600` macro as well as `FILAMENT_SWAP`).
+    pub uses_m600: bool,
     /// Lowest and highest Z reached by any move once Z is known (for CNC: deepest cut, clearance height).
     pub z_range: Option<(f64, f64)>,
     /// First CNC safety problem found (see `analyze`); only enforced for CNC jobs.
@@ -97,6 +99,19 @@ pub fn command_of(line: &str) -> Option<&str> {
     };
     let code = code.trim();
     (!code.is_empty()).then_some(code)
+}
+
+/// A filament swap requested by the G-code: `FILAMENT_SWAP [COLOR=<name>]` or `M600`. Returns the colour (None for
+/// `M600` or no `COLOR`), or None when `cmd` is not a swap.
+pub fn filament_swap(cmd: &str) -> Option<Option<String>> {
+    match code_of(cmd).as_str() {
+        "M600" => Some(None),
+        "FILAMENT_SWAP" => Some(cmd.split_whitespace().skip(1).find_map(|w| {
+            let (k, v) = w.split_once('=')?;
+            k.eq_ignore_ascii_case("COLOR").then(|| v.trim_matches('"').to_string()).filter(|v| !v.is_empty())
+        })),
+        _ => None,
+    }
 }
 
 /// Value of a word like `X12.5` in a command.
@@ -212,6 +227,10 @@ pub fn analyze(reader: impl BufRead) -> std::io::Result<Analysis> {
         a.command_lines += 1;
         match code_of(cmd).as_str() {
             "TIMELAPSE_FRAME" => *m.timelapse_frames.get_or_insert(0) += 1,
+            c @ ("FILAMENT_SWAP" | "M600") => {
+                *m.filament_swaps.get_or_insert(0) += 1;
+                a.uses_m600 |= c == "M600";
+            }
             "G90" => abs_xyz = true,
             "G91" => abs_xyz = false,
             "G53" => issue(lineno, "G53 machine coordinates are not allowed; use the work origin"),
@@ -425,6 +444,12 @@ G90
         assert_eq!(command_of("; only comment"), None);
         assert_eq!(word("G1 X1.5 Y-2 E0.3", 'Y'), Some(-2.0));
         assert_eq!(code_of("g01 X1"), "G1");
+        assert_eq!(filament_swap("FILAMENT_SWAP COLOR=water-blue"), Some(Some("water-blue".into())));
+        assert_eq!(filament_swap("filament_swap"), Some(None));
+        assert_eq!(filament_swap("M600"), Some(None));
+        assert_eq!(filament_swap("M601"), None);
+        let a = analyze("G1 X1\nFILAMENT_SWAP COLOR=red\nG1 X2\nM600\n".as_bytes()).unwrap();
+        assert_eq!((a.metadata.filament_swaps, a.uses_m600), (Some(2), true));
     }
 
     #[test]

@@ -1159,3 +1159,77 @@ async fn cnc_jobs() {
     assert_eq!(st, 200);
     s.wait_job(&other, "completed").await;
 }
+
+/// An overprint job: two swaps, the first with a colour, the second a plain M600.
+fn swap_gcode() -> String {
+    let g = gcode(MODEL, 60, 100.0);
+    let mut out = String::new();
+    for (i, l) in g.lines().enumerate() {
+        out += l;
+        out += "\n";
+        if i == 20 {
+            out += "; OVERPRINT_SWAP water-blue\nFILAMENT_SWAP COLOR=water-blue\n";
+        }
+        if i == 45 {
+            out += "M600\n";
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn filament_swaps() {
+    let s = server().await;
+    for printer in ["slow", "k5"] {
+        s.wait_connected(printer).await;
+        let (st, job) = s.submit(job_json(printer), swap_gcode(), None).await;
+        assert_eq!(st, 201, "{printer}: {job}");
+        assert_eq!(job["metadata"]["filament_swaps"], 2);
+        let id = job["id"].as_str().unwrap().to_string();
+        s.ready(printer, "pla", "0.4").await;
+
+        // the job pauses itself at each swap and says which colour to load
+        let p = s.wait_job(&id, "paused").await;
+        assert_eq!(p["filament_swap"], json!({"color": "water-blue", "index": 1, "count": 2}), "{printer}: {p}");
+        let last = p["history"].as_array().unwrap().last().unwrap().clone();
+        assert!(
+            p["history"].as_array().unwrap().iter().any(|h| h["reason"] == "filament swap: water-blue"),
+            "{printer}: {last}"
+        );
+        assert_eq!(s.get(&format!("/printers/{printer}")).await["current_job"]["filament_swap"]["color"], "water-blue");
+        // loading and purging by hand is allowed while paused; moving is not
+        let (st, e) = s
+            .send(
+                reqwest::Method::POST,
+                &format!("/printers/{printer}/actions"),
+                json!({"action": "extrude", "length_mm": 30}),
+            )
+            .await;
+        assert_eq!(st, 202, "{printer}: {e}");
+        let (st, _) = s
+            .send(reqwest::Method::POST, &format!("/printers/{printer}/actions"), json!({"action": "move", "x": 10}))
+            .await;
+        assert_eq!(st, 409, "{printer}");
+
+        let (st, _) = s.send(reqwest::Method::POST, &format!("/jobs/{id}/actions"), json!({"action": "resume"})).await;
+        assert_eq!(st, 202);
+        let mut p = s.wait_job(&id, "paused").await;
+        for _ in 0..100 {
+            if p["filament_swap"]["index"] == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            p = s.wait_job(&id, "paused").await;
+        }
+        assert_eq!(p["filament_swap"], json!({"color": null, "index": 2, "count": 2}), "{printer}: {p}");
+        let (st, _) = s.send(reqwest::Method::POST, &format!("/jobs/{id}/actions"), json!({"action": "resume"})).await;
+        assert_eq!(st, 202);
+        let done = s.wait_job(&id, "completed").await;
+        assert_eq!(done["filament_swap"], Value::Null);
+    }
+    // laser jobs cannot ask for a filament swap
+    let mut g = laser_gcode(5, 50.0);
+    g += "M600\n";
+    let (st, e) = s.submit(json!({"printer": "sm", "requirements": {"tool": "laser"}}), g, None).await;
+    assert_eq!((st, e["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("unsupported_command")), "{e}");
+}

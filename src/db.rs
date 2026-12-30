@@ -167,6 +167,7 @@ fn job_from_row(r: &Row) -> rusqlite::Result<Job> {
         preview_path: r.get("preview_path")?,
         hold: r.get::<_, i64>("hold")? != 0,
         timelapse: None,
+        filament_swap: None,
     })
 }
 

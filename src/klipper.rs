@@ -77,7 +77,14 @@ struct KJob {
     /// Byte offsets of `;LAYER_CHANGE` lines and the `;Z:` that follows each.
     layers: Vec<(u64, Option<f64>)>,
     cancel: Option<(String, Option<String>)>,
+    /// Filament swaps reached so far, and in the file.
+    swaps: u32,
+    swap_total: Option<u32>,
 }
+
+/// Console line printed by the `FILAMENT_SWAP` macro (`RESPOND PREFIX=uckprint MSG="filament_swap <color>"`) just
+/// before it pauses.
+pub const SWAP_MARKER: &str = "uckprint filament_swap";
 
 /// Merged klippy status (only the fields uckprint uses).
 #[derive(Debug, Default)]
@@ -186,6 +193,8 @@ pub struct KActor {
     last_status_event: Instant,
     last_kick: Instant,
     last_owner_check: Option<Instant>,
+    /// A `FILAMENT_SWAP` marker seen on the console (its colour), waiting for print_stats to report the pause.
+    swap_note: Option<Option<String>>,
 }
 
 pub fn spawn(core: Arc<Core>, cfg: PrinterConfig) -> PrinterHandle {
@@ -202,6 +211,7 @@ pub fn spawn(core: Arc<Core>, cfg: PrinterConfig) -> PrinterHandle {
         toolhead: None,
         door_open: None,
         light: None,
+        filament_swap: None,
     };
     let (live_tx, live_rx) = watch::channel(live.clone());
     let gcode_dir = cfg.gcode_dir(&core.cfg.data_dir);
@@ -224,6 +234,7 @@ pub fn spawn(core: Arc<Core>, cfg: PrinterConfig) -> PrinterHandle {
         last_status_event: Instant::now(),
         last_kick: Instant::now(),
         last_owner_check: None,
+        swap_note: None,
     };
     tokio::spawn(actor.run());
     PrinterHandle { tx, live: live_rx }
@@ -392,6 +403,10 @@ impl KActor {
             return;
         };
         if let Some(line) = v.get("params").and_then(|p| p.get("response")).and_then(Value::as_str) {
+            if let Some(rest) = line.trim().strip_prefix(SWAP_MARKER) {
+                let c = rest.trim();
+                self.swap_note = Some((!c.is_empty() && c != "none").then(|| c.to_string()));
+            }
             self.core.events.publish("printer.console", Some(&self.cfg.id), json!({ "line": line }));
             return;
         }
@@ -470,6 +485,14 @@ impl KActor {
                     .as_array()
                     .is_some_and(|v| v.iter().filter_map(Value::as_str).any(|o| o == LIGHT_OBJECT));
                 self.live.capabilities.insert("light".into(), light);
+                for (cap, obj) in
+                    [("filament_swap_macro", "gcode_macro FILAMENT_SWAP"), ("m600_macro", "gcode_macro M600")]
+                {
+                    let has = result["objects"]
+                        .as_array()
+                        .is_some_and(|v| v.iter().filter_map(Value::as_str).any(|o| o.eq_ignore_ascii_case(obj)));
+                    self.live.capabilities.insert(cap.into(), has);
+                }
             }
         }
     }
@@ -567,13 +590,31 @@ impl KActor {
         match next {
             Next::Paused(by) => {
                 j.phase = Phase::Paused;
+                // A pause from the printer right after the FILAMENT_SWAP marker is that swap.
+                let swap = match (by, self.swap_note.take()) {
+                    (Some(_), Some(color)) => {
+                        j.swaps += 1;
+                        Some(crate::model::FilamentSwap { color, index: j.swaps, count: j.swap_total })
+                    }
+                    _ => None,
+                };
                 let p = self.progress();
                 let _ = self.core.db.set_progress(&id, &p);
                 self.live.progress = Some(p);
-                let _ = self.core.transition(&id, None, JobState::Paused, by, None);
+                let reason = swap.as_ref().map(crate::printer::swap_reason);
+                let _ = self.core.transition(&id, None, JobState::Paused, by, reason.as_deref());
+                if let Some(s) = &swap {
+                    self.core.events.publish(
+                        "job.filament_swap",
+                        Some(&self.cfg.id),
+                        json!({ "job_id": id, "filament_swap": s }),
+                    );
+                }
+                self.live.filament_swap = swap;
             }
             Next::Printing(by) => {
                 j.phase = Phase::Printing;
+                self.live.filament_swap = None;
                 if by.is_some() {
                     let _ = self.core.transition(&id, None, JobState::Printing, by, None);
                 }
@@ -726,6 +767,8 @@ impl KActor {
             estimate: job.metadata.estimated_time_s,
             layers,
             cancel: None,
+            swaps: 0,
+            swap_total: job.metadata.filament_swaps,
         });
         self.script(&[format!("SDCARD_PRINT_FILE FILENAME=\"{file_name}\"")], Pending::Start(job.id.clone())).await;
     }
@@ -747,6 +790,8 @@ impl KActor {
         self.core.finish_job(&self.cfg.id, &j.id, progress, to, error, by, reason);
         info!(printer = %self.cfg.id, job = %j.id, "print {}", to.as_str());
         self.live.current_job = None;
+        self.live.filament_swap = None;
+        self.swap_note = None;
         self.live.progress = None;
         if self.live.connection == "connected" && self.live.state != "error" {
             self.live.state = "idle";
@@ -874,7 +919,11 @@ impl KActor {
                 self.reply(reply, r).await;
             }
             Cmd::Control { control, reply } => {
-                let r = self.require_ready(control.allowed_while_printing()).map(|_| match control {
+                // While a job is paused (e.g. at a filament swap), extruding to load and purge is allowed.
+                let paused = self.job.as_ref().is_some_and(|j| j.phase == Phase::Paused);
+                let allowed =
+                    control.allowed_while_printing() || (paused && matches!(control, Control::Extrude { .. }));
+                let r = self.require_ready(allowed).map(|_| match control {
                     Control::Cooldown => vec!["TURN_OFF_HEATERS".into()],
                     Control::Light { r, g, b } => {
                         let c = |v: f64| v.clamp(0.0, 1.0);

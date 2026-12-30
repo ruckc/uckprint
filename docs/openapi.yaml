@@ -852,6 +852,19 @@ components:
           description: |
             TIMELAPSE_FRAME calls counted in the file (always measured by uckprint): a layer-parked timelapse job.
             Refused with 422 unsupported_command on printers that cannot run the macro.
+        filament_swaps:
+          type: integer
+          description: |
+            FILAMENT_SWAP / M600 commands counted in the file (always measured by uckprint). The job pauses at each
+            for a filament change. 422 unsupported_command for laser/CNC jobs and Klipper printers without the macro.
+
+    FilamentSwap:
+      type: object
+      required: [color, index]
+      properties:
+        color: {type: [string, "null"], examples: [water-blue], description: "FILAMENT_SWAP COLOR; null for M600"}
+        index: {type: integer, minimum: 1, description: Which swap of the job this is}
+        count: {type: [integer, "null"], description: metadata.filament_swaps}
 
     Job:
       type: object
@@ -895,6 +908,9 @@ components:
           properties:
             frames: {type: integer, description: Frames saved so far}
             url: {type: string, description: "/api/v1/jobs/{id}/timelapse/frames"}
+        filament_swap:
+          oneOf: [{$ref: "#/components/schemas/FilamentSwap"}, {type: "null"}]
+          description: Set while the job is paused at a filament swap from its G-code; null otherwise
         updated_at: {type: string, format: date-time}
         created_by: {type: string, description: "Token name, plus actor if given"}
         created_at: {type: string, format: date-time}
@@ -1005,7 +1021,7 @@ components:
     EventType:
       type: string
       enum: [printer.state, printer.status, printer.readiness, printer.owner, printer.toolhead, printer.enclosure, printer.console,
-             job.created, job.state, job.progress, job.timelapse_frame,
+             job.created, job.state, job.progress, job.timelapse_frame, job.filament_swap,
              queue.changed, resync]
 
     Event:
@@ -1024,3 +1040,4 @@ components:
         line: {type: string, description: "printer.console: one line of printer output"}
         n: {type: integer, description: "job.timelapse_frame: frame number (1-based)"}
         frame_at: {type: string, format: date-time, description: "job.timelapse_frame: when the camera took the frame"}
+        filament_swap: {$ref: "#/components/schemas/FilamentSwap"}

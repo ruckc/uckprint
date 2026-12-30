@@ -205,6 +205,34 @@ undone exactly), because the slicer has already retracted for the layer change.
 - Frames stay on the Pi until `DELETE /jobs/{id}/timelapse` (after the client has stored its video), until the job
   is deleted, or for 14 days after the job ends. Rendering the video is the client's job (uckslice runs ffmpeg).
 
+### Filament swaps (overprinting)
+
+A job can pause itself for a filament change, so several colours print in **one** job with the Z reference kept.
+Nothing re-homes or probes over the part. The G-code parks the head above the part first, then gives:
+
+- `FILAMENT_SWAP COLOR=<name>`. The name is `[A-Za-z0-9_-]`, with no spaces; it is shown to the person.
+- or `M600`, with no colour.
+
+uckprint counts them at upload (`metadata.filament_swaps`). They are refused with `422 unsupported_command` for
+laser/CNC jobs, and on a Klipper printer whose config lacks the `FILAMENT_SWAP` macro (or `M600`, if used).
+
+- **Ender 5 (Klipper):**
+  - The `FILAMENT_SWAP` macro in printer.cfg raises `idle_timeout` to 2 h, so heaters and steppers stay on.
+  - It prints `uckprint filament_swap <color>` and calls `PAUSE`.
+  - `RESUME` and `CANCEL_PRINT` set the idle timeout back to 30 min.
+  - `M600` calls `FILAMENT_SWAP`.
+  - pause_resume restores the position and G-code state on resume.
+- **A350 (Marlin):** Snapmaker's firmware has no `M600`, because `ADVANCED_PAUSE_FEATURE` is off. uckprint does not
+  send the line: it pauses the stream there itself and runs `pause_gcode`. On resume it runs `resume_gcode`. Then it
+  restores the job's E mode (`M82`/`M83`), its E position (`G92 E`) and its feed, so hand extrusion during the pause
+  doesn't change the next move.
+- While paused:
+  - the job is `paused`, with history actor `printer` and reason `filament swap: <color>`;
+  - `job.filament_swap` is `{"color": "water-blue" | null, "index": 1, "count": 2}`. It is null at other times;
+  - a `job.filament_swap` event carries the same object and `job_id`;
+  - the `extrude` printer action works, to load and purge filament. Moves and homing stay refused;
+  - resume the job as usual.
+
 ## Endpoints (summary)
 
 | Method | Path | Scope | Purpose |
@@ -253,6 +281,7 @@ data: {"job_id":"j_01JF...","printer":"ender5","from":"queued","to":"printing","
 | `printer.console` | printer output that is not protocol traffic (`data.line`): replies to `POST /printers/{id}/gcode` such as M503, `echo:` messages, Klipper G-code responses |
 | `job.created`, `job.state`, `job.progress` | job lifecycle; progress at most every 5 s or 1 % |
 | `job.timelapse_frame` | a timelapse frame was saved: `data.job_id`, `data.n`, `data.frame_at` |
+| `job.filament_swap` | the job paused at a filament swap: `data.job_id`, `data.filament_swap` (`{color, index, count}`) |
 | `queue.changed` | reorder / hold / release / queue pause |
 
 A `: ping` comment line is sent every 15 s so proxies keep the stream open.

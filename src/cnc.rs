@@ -15,11 +15,14 @@ pub struct Motion {
     pub absolute: bool,
     /// Last `F` word (mm/min).
     pub feed: Option<f64>,
+    /// Extruder position as the G-code sees it, and whether E is absolute (`M82`, or `G90` in Marlin) or relative.
+    pub e: Option<f64>,
+    pub absolute_e: bool,
 }
 
 impl Default for Motion {
     fn default() -> Self {
-        Motion { pos: [None; 3], absolute: true, feed: None }
+        Motion { pos: [None; 3], absolute: true, feed: None, e: None, absolute_e: true }
     }
 }
 
@@ -27,13 +30,19 @@ impl Motion {
     /// Follow one command line (already stripped of comments).
     pub fn update(&mut self, cmd: &str) {
         match code_of(cmd).as_str() {
-            "G90" => self.absolute = true,
-            "G91" => self.absolute = false,
+            // Marlin: G90/G91 set the E mode too
+            "G90" => (self.absolute, self.absolute_e) = (true, true),
+            "G91" => (self.absolute, self.absolute_e) = (false, false),
+            "M82" => self.absolute_e = true,
+            "M83" => self.absolute_e = false,
             "G92" => {
                 for (i, l) in ['X', 'Y', 'Z'].into_iter().enumerate() {
                     if let Some(v) = word(cmd, l) {
                         self.pos[i] = Some(v);
                     }
+                }
+                if let Some(v) = word(cmd, 'E') {
+                    self.e = Some(v);
                 }
             }
             "G0" | "G1" | "G2" | "G3" => {
@@ -44,6 +53,9 @@ impl Motion {
                 }
                 if let Some(f) = word(cmd, 'F') {
                     self.feed = Some(f);
+                }
+                if let Some(v) = word(cmd, 'E') {
+                    self.e = if self.absolute_e { Some(v) } else { self.e.map(|e| e + v) };
                 }
             }
             _ => {}
@@ -91,6 +103,19 @@ pub fn resume(m: &Motion, spindle: Option<&str>, extra: &[String], spinup_ms: u6
     g
 }
 
+/// After a filament swap (manual extrusion with `M83` at its own feed): put back the job's E mode, E position and
+/// feed so its next move extrudes as written.
+pub fn restore_extrusion(m: &Motion) -> Vec<String> {
+    let mut g = vec![if m.absolute_e { "M82".to_string() } else { "M83".to_string() }];
+    if m.absolute_e {
+        g.push(format!("G92 E{}", num(m.e.unwrap_or(0.0))));
+    }
+    if let Some(f) = m.feed {
+        g.push(format!("G1 F{}", num(f)));
+    }
+    g
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,6 +138,14 @@ mod tests {
         assert!(!m.absolute);
         // relative moves before the position is known stay unknown
         assert_eq!(run(&["G91", "G1 Z1"]).pos[2], None);
+    }
+
+    #[test]
+    fn extrusion() {
+        let m = run(&["M82", "G92 E0", "G1 X10 E1.5 F1200", "G1 X20 E3.25"]);
+        assert_eq!(restore_extrusion(&m), ["M82", "G92 E3.25", "G1 F1200"]);
+        let m = run(&["M83", "G1 X10 E1.5 F900"]);
+        assert_eq!(restore_extrusion(&m), ["M83", "G1 F900"]);
     }
 
     #[test]

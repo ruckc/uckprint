@@ -48,6 +48,8 @@ pub struct Live {
     pub door_open: Option<bool>,
     /// Case light colour `[r, g, b]` (0.0-1.0), when the printer has one (Klipper `case_light`).
     pub light: Option<[f64; 3]>,
+    /// The running job is paused at a filament swap from its G-code.
+    pub filament_swap: Option<crate::model::FilamentSwap>,
 }
 
 impl Live {
@@ -267,6 +269,17 @@ struct Running {
     motion: crate::cnc::Motion,
     /// CNC: the job's highest Z (`metadata.work_bounds_z_mm`), where pause and cancel lift to.
     clearance_z: Option<f64>,
+    /// Filament swaps reached so far, and in the file.
+    swaps: u32,
+    swap_total: Option<u32>,
+}
+
+/// History reason for a pause at a filament swap.
+pub fn swap_reason(s: &crate::model::FilamentSwap) -> String {
+    match &s.color {
+        Some(c) => format!("filament swap: {c}"),
+        None => "filament swap".into(),
+    }
 }
 
 impl Running {
@@ -320,6 +333,7 @@ pub fn spawn(core: Arc<Core>, cfg: PrinterConfig) -> PrinterHandle {
         toolhead: None,
         door_open: None,
         light: None,
+        filament_swap: None,
     };
     let (live_tx, live_rx) = watch::channel(live.clone());
     let actor = Actor {
@@ -609,6 +623,33 @@ impl Actor {
                                         "M3" | "M4" => j.spindle = Some(cmd.clone()),
                                         "M5" => j.spindle = None,
                                         _ => {}
+                                    }
+                                    if let Some(color) = gcode::filament_swap(&cmd)
+                                        && j.tool == Tool::Fdm
+                                    {
+                                        // Not sent: Snapmaker's Marlin has no M600 (ADVANCED_PAUSE_FEATURE is off), so
+                                        // uckprint pauses here itself. The G-code has already parked the head.
+                                        j.swaps += 1;
+                                        let swap =
+                                            crate::model::FilamentSwap { color, index: j.swaps, count: j.swap_total };
+                                        j.phase = RunPhase::Pausing;
+                                        self.live.state = "pausing";
+                                        let id = j.id.clone();
+                                        let reason = swap_reason(&swap);
+                                        let _ = self.core.transition(
+                                            &id,
+                                            None,
+                                            JobState::Pausing,
+                                            Some("printer"),
+                                            Some(&reason),
+                                        );
+                                        self.core.events.publish(
+                                            "job.filament_swap",
+                                            Some(&self.cfg.id),
+                                            json!({ "job_id": id, "filament_swap": swap }),
+                                        );
+                                        self.live.filament_swap = Some(swap);
+                                        break;
                                     }
                                     j.motion.update(&cmd);
                                     return self.write_numbered(&cmd, Kind::Job).await;
@@ -944,6 +985,8 @@ impl Actor {
             spindle: None,
             motion: crate::cnc::Motion::default(),
             clearance_z: job.metadata.work_bounds_z_mm.map(|b| b[1]),
+            swaps: 0,
+            swap_total: job.metadata.filament_swaps,
         });
     }
 
@@ -966,6 +1009,7 @@ impl Actor {
         self.core.finish_job(&self.cfg.id, &j.id, j.progress(), to, error, by, reason);
         info!(printer = %self.cfg.id, job = %j.id, "print {}", to.as_str());
         self.live.current_job = None;
+        self.live.filament_swap = None;
         self.live.progress = None;
         if self.live.connection == "connected" {
             self.live.state = "idle";
@@ -1009,13 +1053,17 @@ impl Actor {
                         c.prio.extend(j.spindle.clone());
                     } else {
                         c.prio.extend(self.cfg.resume_gcode.iter().cloned());
+                        // Extruding by hand while paused (a filament swap) changed the E mode, position and feed.
+                        c.prio.extend(crate::cnc::restore_extrusion(&j.motion));
                     }
                 }
+                self.live.filament_swap = None;
                 self.live.state = "printing";
                 let _ = core.transition(job_id, None, JobState::Printing, Some(actor), reason);
             }
             (JobAction::Resume, RunPhase::Pausing) => {
                 j.phase = RunPhase::Printing;
+                self.live.filament_swap = None;
                 self.live.state = "printing";
                 let _ = core.transition(job_id, None, JobState::Printing, Some(actor), reason);
             }
@@ -1090,7 +1138,11 @@ impl Actor {
                 let _ = reply.send(r);
             }
             Cmd::Control { control, reply } => {
-                let r = self.require_ready(control.allowed_while_printing()).map(|_| {
+                // While an FDM job is paused (e.g. at a filament swap), extruding to load and purge is allowed.
+                let paused_fdm = self.job.as_ref().is_some_and(|j| j.phase == RunPhase::Paused && j.tool == Tool::Fdm);
+                let allowed =
+                    control.allowed_while_printing() || (paused_fdm && matches!(control, Control::Extrude { .. }));
+                let r = self.require_ready(allowed).map(|_| {
                     let c = self.conn.as_mut().unwrap();
                     c.prio.extend(control.gcode());
                 });

@@ -208,10 +208,11 @@ fn decorate(st: &AppState, jobs: &mut [Job]) -> R<()> {
     for j in jobs.iter_mut().filter(|j| j.state.is_running()) {
         if let Some(h) = st.printers.get(&j.printer) {
             let live = h.live.borrow();
-            if live.current_job.as_deref() == Some(j.id.as_str())
-                && let Some(p) = &live.progress
-            {
-                j.progress = p.clone();
+            if live.current_job.as_deref() == Some(j.id.as_str()) {
+                if let Some(p) = &live.progress {
+                    j.progress = p.clone();
+                }
+                j.filament_swap = live.filament_swap.clone();
             }
         }
     }
@@ -261,6 +262,7 @@ fn printer_json(st: &AppState, id: &str) -> R<Value> {
             if let Some(p) = &live.progress {
                 j.progress = p.clone();
             }
+            j.filament_swap = live.filament_swap.clone();
             j
         }),
         None => None,
@@ -961,6 +963,9 @@ async fn submit_job(State(st): State<AppState>, p: Principal, headers: HeaderMap
     if a.metadata.timelapse_frames.is_some() {
         check_timelapse(&st, &sub.printer)?;
     }
+    if a.metadata.filament_swaps.is_some() {
+        check_filament_swap(&st, &sub.printer, &req, a.uses_m600)?;
+    }
     let parsed = &a.metadata;
     if let Some(model) = &parsed.sliced_for
         && !pcfg.sliced_for.is_empty()
@@ -1056,6 +1061,7 @@ async fn submit_job(State(st): State<AppState>, p: Principal, headers: HeaderMap
     // What uckprint measured, not what the client claims.
     metadata.work_bounds_mm = a.metadata.work_bounds_mm;
     metadata.timelapse_frames = a.metadata.timelapse_frames;
+    metadata.filament_swaps = a.metadata.filament_swaps;
     metadata.work_bounds_z_mm = (req.tool == Tool::Cnc)
         .then_some(a.z_range)
         .flatten()
@@ -1388,6 +1394,26 @@ fn check_timelapse(st: &AppState, printer_id: &str) -> R<()> {
             "the G-code calls TIMELAPSE_FRAME, but {}'s Klipper config has no such macro",
             cfg.name
         ));
+    }
+    Ok(())
+}
+
+/// 422 unsupported_command when the printer cannot pause at the file's `FILAMENT_SWAP` / `M600`. Marlin printers
+/// always can (uckprint pauses there itself); Klipper needs the macros in printer.cfg.
+fn check_filament_swap(st: &AppState, printer_id: &str, req: &Requirements, m600: bool) -> R<()> {
+    let cfg = st.core.cfg.printer(printer_id).ok_or_else(|| ApiError::invalid("unknown printer"))?;
+    let refuse = |why: String| Err(ApiError::new(422, "unsupported_command", why));
+    if req.tool != Tool::Fdm {
+        return refuse("filament swaps are for FDM jobs only".into());
+    }
+    if cfg.driver != crate::config::Driver::Klipper {
+        return Ok(());
+    }
+    let caps = st.printers.get(printer_id).map(|h| h.live.borrow().capabilities.clone()).unwrap_or_default();
+    for (cap, macro_) in [("filament_swap_macro", "FILAMENT_SWAP"), ("m600_macro", "M600")] {
+        if (macro_ == "FILAMENT_SWAP" || m600) && caps.get(cap) == Some(&false) {
+            return refuse(format!("the G-code calls {macro_}, but {}'s Klipper config has no such macro", cfg.name));
+        }
     }
     Ok(())
 }
