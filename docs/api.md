@@ -130,8 +130,53 @@ config section refuse such jobs with `422 unsupported_tool`. `GET /printers/{id}
 - **Not covered:** focus height is set on the machine's touchscreen; Snapmaker has no serial command for it. If
   the serial link drops mid-job, uckprint cannot send `M5`; the firmware's own behaviour then applies.
 
-Firmware facts come from Snapmaker2-Controller (`M1005_1007.cpp`, `M3-M5.cpp`, `M1010.cpp`, `enclosure.cpp`).
-They have not yet been checked on the owner's A350.
+#### CNC
+
+CNC G-code is relative to a work origin set on the machine, with **Z0 = the stock top**. uckprint never homes
+during or between CNC jobs. Homing clears Marlin's work offset, so the origin would be lost.
+
+- **Job:** `requirements = {"tool": "cnc", "bit": {"type": "flat"|"ball"|"v", "diameter_mm": 3.175, "flutes": 2,
+  "angle_deg": 30}, "sequence": {...}}`. `bit` is required. `metadata.cnc = {spindle_rpm, stock_mm: {x, y, z},
+  origin, material, ...}` is kept as sent (extra keys too). Submit with `hold: true`; a person releases it.
+- **Readiness:** `{"state": "ready", "tool": "cnc", "bit": {"type": ..., "diameter_mm": ...}}`. A job whose bit
+  differs in type or diameter from the declared one is blocked with `tool_mismatch`. Readiness resets after every
+  job, so each part needs a fresh declaration.
+- **Upload checks** (`422 requirements_mismatch`, naming the line):
+  - no `G28` and no `G53`;
+  - an X/Y move only after a move to a known Z (lift to a safe Z first, e.g. `G0 Z5`);
+  - spindle on as `M3 P<percent>`, because `S` alone is ignored by the 50 W module;
+  - a `G4` dwell between the `M3` that starts the spindle and the first move below Z0;
+  - no move below Z0 with the spindle off;
+  - at least one `M3`.
+
+  The following give `422 out_of_bounds`:
+  - the deepest cut is below `-metadata.cnc.stock_mm.z`;
+  - the deepest cut is below `-cnc.max_depth_mm`;
+  - the Z span exceeds the machine's Z travel.
+
+  uckprint records `metadata.work_bounds_z_mm = [deepest Z, highest Z]`. The highest Z is the job's clearance
+  height.
+- **Pause:** uckprint stops streaming and lifts to the clearance height, or stays put if already higher. It does
+  this before `M5`, so the bit leaves the cut while still spinning, then sends the tool's `pause_gcode`.
+- **Resume:** `G90`, the tool's `resume_gcode`, then the last `M3`. Then `G4 P<spinup_ms>`, because the firmware
+  returns from `M3` at once and has no speed feedback. Then `G1` down to the paused Z at `plunge_feed_mm_min`,
+  then the job's feed and `G91` if it was in relative mode.
+- **Cancel and every other end:** the same lift, then `M5`, then `cancel_gcode`.
+- Jog and home are refused while any job is running or paused.
+- **Multi-file jobs** (e.g. roughing, then finishing after a bit change) are one job per file, each with
+  `requirements.sequence = {group, index (0-based), count, label}`:
+  - Part *k* > 0 starts only if part *k−1* of the same group was the last job to end on the printer and it
+    completed. Otherwise it is blocked with `sequence_order`.
+  - While a group is part-way through (its next part is pending), every other job is blocked with
+    `sequence_in_progress`. Cancelling or deleting the remaining parts frees the printer.
+- **Bit change:** XY must not move. After mounting the new bit, jog it down to touch the stock top and send
+  `{"action": "set_work_origin", "axes": ["z"]}`. That sends `G92 Z0`: it needs a `cnc` config section and is
+  refused while a job runs. Without `axes` it zeroes X, Y and Z.
+- **Config** (`[printers.cnc]`): `work_area` (X/Y), `max_depth_mm`, `spinup_ms` (default 4000),
+  `plunge_feed_mm_min` (default 150), and `pause_gcode` / `resume_gcode` / `cancel_gcode`.
+
+Firmware facts come from Snapmaker2-Controller (`M1005_1007.cpp`, `M3-M5.cpp`, `M1010.cpp`, `enclosure.cpp`,
+`toolhead_cnc.cpp`, `system.cpp`). They have not yet been checked on the owner's A350.
 
 ### G-code metadata
 

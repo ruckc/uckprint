@@ -43,6 +43,12 @@ pub fn readiness_block(req: &Requirements, r: &Readiness, g: &Gate) -> Option<&'
         {
             return Some("tool_mismatch");
         }
+        if req.tool == Tool::Cnc
+            && let Some(want) = &req.bit
+            && !r.bit.as_ref().is_some_and(|b| b.same(want))
+        {
+            return Some("tool_mismatch");
+        }
         if g.door_open {
             return Some("door_open");
         }
@@ -74,13 +80,45 @@ pub fn own_block(job_hold: bool, req: &Requirements, gate: Gate, r: &Readiness) 
     readiness_block(req, r, &gate)
 }
 
+/// A multi-file job part-way through on a printer: `(group, index of the next part)`. It is open when the last job
+/// to end on the printer was a completed part that is not the last one, and the next part is still pending.
+pub fn open_sequence(last_ended: Option<&Job>, pending: &[Job]) -> Option<(String, u32)> {
+    let l = last_ended.filter(|l| l.state == JobState::Completed)?;
+    let s = l.requirements.sequence.as_ref()?;
+    let next = s.index + 1;
+    let pending_next =
+        pending.iter().any(|j| j.requirements.sequence.as_ref().is_some_and(|p| p.group == s.group && p.index == next));
+    (next < s.count && pending_next).then(|| (s.group.clone(), next))
+}
+
+/// Why `req` cannot start given the open multi-file job, if anything.
+pub fn sequence_block(req: &Requirements, open: Option<&(String, u32)>) -> Option<&'static str> {
+    match (open, &req.sequence) {
+        (Some((g, n)), Some(s)) if s.group == *g && s.index == *n => None,
+        (Some((g, _)), Some(s)) if s.group == *g => Some("sequence_order"),
+        (Some(_), _) => Some("sequence_in_progress"),
+        (None, Some(s)) if s.index > 0 => Some("sequence_order"),
+        (None, _) => None,
+    }
+}
+
+fn block(j: &Job, held: bool, gate: Gate, r: &Readiness, open: Option<&(String, u32)>) -> Option<&'static str> {
+    // A part waiting for an earlier one says so before anything about the bit or readiness.
+    if held {
+        return Some("held");
+    }
+    sequence_block(&j.requirements, open).or_else(|| own_block(false, &j.requirements, gate, r))
+}
+
 /// Set `position` and `blocked_reason` on the printer's pending jobs (in queue order). The first queued job whose
-/// requirements match the declared readiness starts next; later startable jobs are `waiting_turn`.
-pub fn annotate(pending: &mut [Job], gate: Gate, r: &Readiness) {
+/// requirements match the declared readiness starts next; later startable jobs are `waiting_turn`. `last_ended` is
+/// the job that ended most recently on the printer (for multi-file jobs).
+pub fn annotate(pending: &mut [Job], gate: Gate, r: &Readiness, last_ended: Option<&Job>) {
+    let open = open_sequence(last_ended, pending);
     let mut found = false;
     for (i, j) in pending.iter_mut().enumerate() {
         j.position = Some(i as i64);
-        let own = own_block(j.state == JobState::Held, &j.requirements, gate, r);
+        let own = block(j, j.state == JobState::Held, gate, r, open.as_ref());
         j.blocked_reason = match own {
             Some(b) => Some(b.to_string()),
             None if found => Some("waiting_turn".into()),
@@ -93,8 +131,9 @@ pub fn annotate(pending: &mut [Job], gate: Gate, r: &Readiness) {
 }
 
 /// Index of the job that should start now.
-pub fn next_startable(pending: &[Job], gate: Gate, r: &Readiness) -> Option<usize> {
-    pending.iter().position(|j| j.state == JobState::Queued && own_block(false, &j.requirements, gate, r).is_none())
+pub fn next_startable(pending: &[Job], gate: Gate, r: &Readiness, last_ended: Option<&Job>) -> Option<usize> {
+    let open = open_sequence(last_ended, pending);
+    pending.iter().position(|j| j.state == JobState::Queued && block(j, false, gate, r, open.as_ref()).is_none())
 }
 
 #[cfg(test)]
@@ -132,5 +171,23 @@ mod tests {
         assert_eq!(own_block(false, &laser, det(Tool::Fdm, None), &laser_ready), Some("tool_mismatch"));
         let door = Gate { door_open: true, ..det(Tool::Laser, Some(10.0)) };
         assert_eq!(own_block(false, &laser, door, &laser_ready), Some("door_open"));
+    }
+
+    #[test]
+    fn sequences() {
+        use crate::model::Sequence;
+        let seq = |g: &str, i: u32| Requirements {
+            tool: Tool::Cnc,
+            sequence: Some(Sequence { group: g.into(), index: i, count: 2, label: None }),
+            ..Default::default()
+        };
+        let open = Some(("a".to_string(), 1));
+        assert_eq!(sequence_block(&seq("a", 1), open.as_ref()), None);
+        assert_eq!(sequence_block(&seq("a", 0), open.as_ref()), Some("sequence_order"));
+        assert_eq!(sequence_block(&seq("b", 0), open.as_ref()), Some("sequence_in_progress"));
+        assert_eq!(sequence_block(&Requirements::default(), open.as_ref()), Some("sequence_in_progress"));
+        assert_eq!(sequence_block(&seq("a", 0), None), None);
+        assert_eq!(sequence_block(&seq("a", 1), None), Some("sequence_order"));
+        assert_eq!(sequence_block(&Requirements::default(), None), None);
     }
 }

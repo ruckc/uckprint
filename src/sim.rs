@@ -56,6 +56,12 @@ async fn run(dev: DuplexStream, opts: SimOptions) -> std::io::Result<()> {
     let mut laser_on = false;
     let mut laser_power = 0.0f64;
     let mut door_check = false;
+    // CNC module: where the bit is, whether the spindle has had a dwell since it started, and how many unsafe
+    // moments (spindle stopped below Z0, or a plunge below Z0 without a running, settled spindle) were seen.
+    let cnc = opts.toolhead.as_deref().is_some_and(|t| t.contains("CNC"));
+    let mut motion = crate::cnc::Motion::default();
+    let mut settled = true;
+    let mut unsafe_events = 0u32;
     w.write_all(b"start\necho: uckprint simulated Marlin\n").await?;
 
     let temps = |t: &Heater, b: &Heater| {
@@ -112,6 +118,21 @@ async fn run(dev: DuplexStream, opts: SimOptions) -> std::io::Result<()> {
                 }
                 let code = cmd.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
                 let s = crate::gcode::word(cmd, 'S');
+                if cnc {
+                    let below = |m: &crate::cnc::Motion| m.pos[2].is_some_and(|z| z < -1e-6);
+                    match code.as_str() {
+                        "M3" | "M4" if !laser_on => settled = false,
+                        "G4" => settled = true,
+                        "M5" if laser_on && below(&motion) => unsafe_events += 1,
+                        "G0" | "G1" | "G2" | "G3" => {
+                            motion.update(cmd);
+                            if below(&motion) && !(laser_on && settled) {
+                                unsafe_events += 1;
+                            }
+                        }
+                        _ => motion.update(cmd),
+                    }
+                }
                 match code.as_str() {
                     "M105" => { w.write_all(format!("ok {}\n", temps(&tool, &bed)).as_bytes()).await?; }
                     "M115" => {
@@ -150,6 +171,10 @@ async fn run(dev: DuplexStream, opts: SimOptions) -> std::io::Result<()> {
                         let mut r = format!("echo:Tool Head: {th}\n");
                         if th.ends_with("LASER") {
                             r += &format!("Current Status: {}\nCurrent Power: {laser_power}\nFocus Height: 12.00\n", if laser_on { "ON" } else { "OFF" });
+                        }
+                        if cnc {
+                            let z = motion.pos[2].map(|z| format!("{z:.3}")).unwrap_or_else(|| "?".into());
+                            r += &format!("echo:sim cnc spindle={} z={z} unsafe={unsafe_events}\n", if laser_on { "on" } else { "off" });
                         }
                         w.write_all(format!("{r}ok\n").as_bytes()).await?;
                     }

@@ -20,6 +20,10 @@ pub struct Analysis {
     pub tool_on_moves: u64,
     /// Spindle/laser commands (M3, M4) seen.
     pub spindle_commands: u64,
+    /// Lowest and highest Z reached by any move once Z is known (for CNC: deepest cut, clearance height).
+    pub z_range: Option<(f64, f64)>,
+    /// First CNC safety problem found (see `analyze`); only enforced for CNC jobs.
+    pub cnc_issue: Option<String>,
 }
 
 impl Analysis {
@@ -124,10 +128,19 @@ pub fn analyze(reader: impl BufRead) -> std::io::Result<Analysis> {
     let mut first_line = true;
     let mut layer_changes = 0u32;
     let mut tool_on = false;
+    // CNC: Z set yet, spindle has dwelt since it started, line number for messages.
+    let (mut z_known, mut dwelt, mut lineno) = (false, true, 0u64);
+    let mut cnc_issue: Option<String> = None;
+    let mut issue = |n: u64, msg: &str| {
+        if cnc_issue.is_none() {
+            cnc_issue = Some(format!("line {n}: {msg}"));
+        }
+    };
     let (mut wmin, mut wmax) = ([f64::MAX; 2], [f64::MIN; 2]);
 
     for line in reader.lines() {
         let line = line?;
+        lineno += 1;
         let t = line.trim();
         if first_line {
             first_line = false;
@@ -201,12 +214,23 @@ pub fn analyze(reader: impl BufRead) -> std::io::Result<Analysis> {
             "TIMELAPSE_FRAME" => *m.timelapse_frames.get_or_insert(0) += 1,
             "G90" => abs_xyz = true,
             "G91" => abs_xyz = false,
+            "G53" => issue(lineno, "G53 machine coordinates are not allowed; use the work origin"),
+            "G4" => dwelt = true,
             "M3" | "M4" => {
                 a.spindle_commands += 1;
+                if word(cmd, 'P').is_none() && word(cmd, 'S').is_some() {
+                    issue(lineno, "spindle speed must be M3 P<percent>: the Snapmaker CNC module ignores S");
+                }
+                if !tool_on {
+                    dwelt = false;
+                }
                 // M3 S0 / P0 leaves the output off; no S/P means "on at the current power".
                 tool_on = !matches!(word(cmd, 'S').or(word(cmd, 'P')), Some(v) if v <= 0.0);
             }
-            "M5" => tool_on = false,
+            "M5" => {
+                tool_on = false;
+                dwelt = true;
+            }
             "M82" => abs_e = true,
             "M83" => abs_e = false,
             "G92" => {
@@ -220,6 +244,7 @@ pub fn analyze(reader: impl BufRead) -> std::io::Result<Analysis> {
                 }
             }
             "G28" => {
+                issue(lineno, "G28 homes the machine and clears the work origin; CNC G-code must not home");
                 // Homing: position becomes the home position; assume origin for the axes homed.
                 let any = ['X', 'Y', 'Z'].iter().any(|l| cmd.to_ascii_uppercase().contains(*l));
                 for (i, l) in ['X', 'Y', 'Z'].iter().enumerate() {
@@ -245,6 +270,25 @@ pub fn analyze(reader: impl BufRead) -> std::io::Result<Analysis> {
                     None => false,
                 };
                 let moves_xy = start[0] != pos[0] || start[1] != pos[1] || c == "G2" || c == "G3";
+                if word(cmd, 'Z').is_some() && (abs_xyz || z_known) {
+                    z_known = true;
+                }
+                if z_known {
+                    let (lo, hi) = a.z_range.unwrap_or((pos[2], pos[2]));
+                    a.z_range = Some((lo.min(pos[2]).min(start[2]), hi.max(pos[2])));
+                    if pos[2] < -1e-6 {
+                        if !tool_on {
+                            issue(lineno, "move below Z0 (into the stock) with the spindle off");
+                        } else if !dwelt {
+                            issue(
+                                lineno,
+                                "move below Z0 before a G4 dwell after the spindle started (it needs time to reach speed)",
+                            );
+                        }
+                    }
+                } else if moves_xy {
+                    issue(lineno, "X/Y move before any move to a safe Z: lift first (e.g. G0 Z5)");
+                }
                 if tool_on && moves_xy {
                     a.tool_on_moves += 1;
                     for p in [start, pos] {
@@ -281,6 +325,7 @@ pub fn analyze(reader: impl BufRead) -> std::io::Result<Analysis> {
         let r = |v: f64| (v * 1000.0).round() / 1000.0;
         m.work_bounds_mm = Some([r(wmin[0]), r(wmin[1]), r(wmax[0]), r(wmax[1])]);
     }
+    a.cnc_issue = cnc_issue;
     a.metadata = m;
     Ok(a)
 }
@@ -380,5 +425,20 @@ G90
         assert_eq!(command_of("; only comment"), None);
         assert_eq!(word("G1 X1.5 Y-2 E0.3", 'Y'), Some(-2.0));
         assert_eq!(code_of("g01 X1"), "G1");
+    }
+
+    #[test]
+    fn cnc_checks() {
+        let ok = ";tool: cnc\nG90\nG0 Z5\nG0 X10 Y10\nM3 P80\nG4 S3\nG1 Z-2 F200\nG1 X40 F800\nG0 Z5\nM5\n";
+        let a = analyze(ok.as_bytes()).unwrap();
+        assert_eq!(a.cnc_issue, None);
+        assert_eq!(a.z_range, Some((-2.0, 5.0)));
+        let issue = |g: String| analyze(g.as_bytes()).unwrap().cnc_issue.unwrap_or_default();
+        assert!(issue(ok.replace("G0 X10", "G28\nG0 X10")).contains("G28"));
+        assert!(issue(ok.replace("M3 P80", "M3 S12000")).contains("M3 P"));
+        assert!(issue(ok.replace("G4 S3\n", "")).contains("G4"));
+        assert!(issue(ok.replace("G0 Z5\nG0 X10 Y10", "G0 X10 Y10\nG0 Z5")).contains("safe Z"));
+        assert!(issue(ok.replace("M3 P80\nG4 S3\n", "")).contains("spindle off"));
+        assert!(issue(ok.replace("G1 X40", "G53 G0 X0\nG1 X40")).contains("G53"));
     }
 }

@@ -56,10 +56,73 @@ pub struct Requirements {
     /// detected toolhead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub laser_w: Option<f64>,
+    /// CNC only: the cutter the G-code was made for. The readiness declaration must name the same bit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit: Option<Bit>,
+    /// One part of a multi-file job (e.g. roughing, then finishing after a bit change). Parts start in order on one
+    /// printer, with no other job in between.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<Sequence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bed_temp_c: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nozzle_temp_c: Option<f64>,
+}
+
+/// A CNC cutter.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Bit {
+    /// `flat`, `ball`, `v`, ... (compared case-insensitively).
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub diameter_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flutes: Option<u32>,
+    /// V bits: included angle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_deg: Option<f64>,
+}
+
+impl Bit {
+    pub fn same(&self, o: &Bit) -> bool {
+        self.kind.trim().eq_ignore_ascii_case(o.kind.trim()) && (self.diameter_mm - o.diameter_mm).abs() < 0.01
+    }
+}
+
+/// Position of a job within a multi-file job.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Sequence {
+    /// Shared by every part (any string chosen by the client, e.g. its own job id).
+    pub group: String,
+    /// 0-based.
+    pub index: u32,
+    pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// CNC job details from the CAM side, kept for display (`stock_mm.z` also bounds the cut depth).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CncInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spindle_rpm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_mm: Option<Stock>,
+    /// Where the work origin is on the stock, e.g. `stock-top-front-left`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    /// Anything else the client sent.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct Stock {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -109,6 +172,13 @@ pub struct GcodeMetadata {
     /// job's own coordinates (relative to the work origin set on the machine).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_bounds_mm: Option<[f64; 4]>,
+    /// CNC: `[deepest Z cut, highest Z]` over all moves, in the job's coordinates (Z0 = the work origin). The highest
+    /// Z is the job's clearance height: uckprint lifts there on pause and cancel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_bounds_z_mm: Option<[f64; 2]>,
+    /// CNC job details sent by the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cnc: Option<CncInfo>,
     /// Number of `TIMELAPSE_FRAME` commands: a layer-parked timelapse job. Always taken from the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timelapse_frames: Option<u32>,
@@ -131,7 +201,9 @@ impl GcodeMetadata {
             nozzle_diameter,
             filament_type,
             tool,
-            work_bounds_mm
+            work_bounds_mm,
+            work_bounds_z_mm,
+            cnc
         );
         self
     }
@@ -262,6 +334,9 @@ pub struct Readiness {
     pub tool: Option<Tool>,
     pub filament: Option<String>,
     pub nozzle: Option<String>,
+    /// CNC: the declared bit.
+    #[serde(default)]
+    pub bit: Option<Bit>,
     pub reason: Option<String>,
     pub confirmed_by: Option<String>,
     pub confirmed_at: Option<String>,
@@ -275,6 +350,7 @@ impl Readiness {
             tool: None,
             filament: None,
             nozzle: None,
+            bit: None,
             reason: Some("never confirmed".into()),
             confirmed_by: None,
             confirmed_at: None,

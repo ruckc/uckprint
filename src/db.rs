@@ -177,6 +177,10 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has_tool {
         conn.execute_batch("ALTER TABLE readiness ADD COLUMN tool TEXT")?;
     }
+    let has_bit: bool = conn.prepare("SELECT 1 FROM pragma_table_info('readiness') WHERE name='bit'")?.exists([])?;
+    if !has_bit {
+        conn.execute_batch("ALTER TABLE readiness ADD COLUMN bit TEXT")?;
+    }
     Ok(())
 }
 
@@ -359,6 +363,18 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The job that ended most recently on `printer`.
+    pub fn last_ended_job(&self, printer: &str) -> Result<Option<Job>> {
+        Ok(self
+            .c()
+            .query_row(
+                "SELECT * FROM jobs WHERE printer=? AND ended_at IS NOT NULL ORDER BY ended_at DESC, rowid DESC LIMIT 1",
+                [printer],
+                job_from_row,
+            )
+            .optional()?)
+    }
+
     /// Jobs in a running state (any printer); used at startup to fail prints interrupted by a restart.
     pub fn running_jobs(&self) -> Result<Vec<Job>> {
         let c = self.c();
@@ -469,7 +485,7 @@ impl Db {
         Ok(self
             .c()
             .query_row(
-                "SELECT state, filament, nozzle, reason, confirmed_by, confirmed_at, updated_at, tool FROM readiness \
+                "SELECT state, filament, nozzle, reason, confirmed_by, confirmed_at, updated_at, tool, bit FROM readiness \
                  WHERE printer=?",
                 [printer],
                 |r| {
@@ -484,6 +500,7 @@ impl Db {
                         tool: r
                             .get::<_, Option<String>>(7)?
                             .and_then(|t| serde_json::from_value(serde_json::Value::String(t)).ok()),
+                        bit: r.get::<_, Option<String>>(8)?.and_then(|b| serde_json::from_str(&b).ok()),
                     })
                 },
             )
@@ -493,10 +510,11 @@ impl Db {
 
     pub fn set_readiness(&self, printer: &str, r: &Readiness) -> Result<()> {
         self.c().execute(
-            "INSERT INTO readiness(printer, state, filament, nozzle, reason, confirmed_by, confirmed_at, updated_at, tool) \
-             VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(printer) DO UPDATE SET state=excluded.state, \
+            "INSERT INTO readiness(printer, state, filament, nozzle, reason, confirmed_by, confirmed_at, updated_at, tool, bit) \
+             VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(printer) DO UPDATE SET state=excluded.state, \
              filament=excluded.filament, nozzle=excluded.nozzle, reason=excluded.reason, \
-             confirmed_by=excluded.confirmed_by, confirmed_at=excluded.confirmed_at, updated_at=excluded.updated_at, tool=excluded.tool",
+             confirmed_by=excluded.confirmed_by, confirmed_at=excluded.confirmed_at, updated_at=excluded.updated_at, tool=excluded.tool, \
+             bit=excluded.bit",
             params![
                 printer,
                 r.state,
@@ -506,7 +524,8 @@ impl Db {
                 r.confirmed_by,
                 r.confirmed_at,
                 r.updated_at,
-                r.tool.map(|t| t.as_str())
+                r.tool.map(|t| t.as_str()),
+                r.bit.as_ref().map(|b| serde_json::to_string(b).unwrap_or_default())
             ],
         )?;
         Ok(())

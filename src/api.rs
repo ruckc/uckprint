@@ -220,8 +220,9 @@ fn decorate(st: &AppState, jobs: &mut [Job]) -> R<()> {
         if !cache.contains_key(&j.printer) {
             let mut pending = st.core.db.pending_jobs(&j.printer)?;
             let r = st.core.db.readiness(&j.printer)?;
+            let last = st.core.db.last_ended_job(&j.printer)?;
             if let Ok(g) = gate(st, &j.printer) {
-                queue::annotate(&mut pending, g, &r);
+                queue::annotate(&mut pending, g, &r, last.as_ref());
             }
             cache.insert(
                 j.printer.clone(),
@@ -249,8 +250,10 @@ fn printer_json(st: &AppState, id: &str) -> R<Value> {
     let readiness = st.core.db.readiness(id)?;
     let paused = st.core.db.queue_paused(id)?;
     let mut pending = st.core.db.pending_jobs(id)?;
-    queue::annotate(&mut pending, live.gate(paused), &readiness);
-    let next = queue::next_startable(&pending, live.gate(paused), &readiness).map(|i| pending[i].id.clone());
+    let last = st.core.db.last_ended_job(id)?;
+    queue::annotate(&mut pending, live.gate(paused), &readiness, last.as_ref());
+    let next =
+        queue::next_startable(&pending, live.gate(paused), &readiness, last.as_ref()).map(|i| pending[i].id.clone());
     let blocked = pending.iter().find(|j| j.state == JobState::Queued).and_then(|j| j.blocked_reason.clone());
     let current = match &live.current_job {
         Some(jid) => st.core.db.job(jid)?.map(|mut j| {
@@ -335,6 +338,9 @@ struct ReadinessUpdate {
     tool: Option<Tool>,
     filament: Option<String>,
     nozzle: Option<String>,
+    /// CNC: the bit now mounted (required for tool=cnc).
+    #[serde(default)]
+    bit: Option<crate::model::Bit>,
     reason: Option<String>,
 }
 
@@ -378,6 +384,17 @@ async fn put_readiness(
                     return Err(ApiError::invalid(format!("nozzle {n:?} is not one of {:?}", cfg.nozzles)));
                 }
             }
+            let bit = if tool == Tool::Cnc {
+                let Some(b) = body.bit else {
+                    return Err(ApiError::invalid("state=ready with tool=cnc requires bit {type, diameter_mm}"));
+                };
+                if b.kind.trim().is_empty() || !(b.diameter_mm > 0.0 && b.diameter_mm < 50.0) {
+                    return Err(ApiError::invalid("bit needs a type and a diameter_mm between 0 and 50"));
+                }
+                Some(b)
+            } else {
+                None
+            };
             if h.live.borrow().current_job.is_some() {
                 return Err(ApiError::new(409, "printer_busy", "a print is running; the bed is not clear"));
             }
@@ -386,6 +403,7 @@ async fn put_readiness(
                 tool: Some(tool),
                 filament: f,
                 nozzle: n,
+                bit,
                 reason: body.reason,
                 confirmed_by: Some(p.who()),
                 confirmed_at: Some(now.clone()),
@@ -460,6 +478,12 @@ enum PrinterActionBody {
         on: bool,
         brightness: Option<f64>,
         color: Option<String>,
+    },
+    /// CNC printers: make the current head position the work origin on the given axes (default all three). Use
+    /// after a bit change with `["z"]`, having touched the new bit off on the stock top.
+    SetWorkOrigin {
+        #[serde(default)]
+        axes: Vec<String>,
     },
     EmergencyStop,
     /// Close the port and leave the printer to another host (OctoPrint) until `claim`. Persists across restarts.
@@ -554,6 +578,24 @@ async fn printer_action(
             let k = if on { level } else { 0.0 };
             let control = Control::Light { r: r * k, g: g * k, b: b * k };
             h.call(|reply| Cmd::Control { control, reply }).await?
+        }
+        PrinterActionBody::SetWorkOrigin { axes } => {
+            if st.core.cfg.printer(&id).is_none_or(|c| c.cnc.is_none()) {
+                return Err(ApiError::new(422, "unsupported_command", format!("{id} has no CNC support configured")));
+            }
+            let mut a = vec![];
+            for x in if axes.is_empty() { vec!["x".into(), "y".into(), "z".into()] } else { axes } {
+                let c = match x.to_ascii_lowercase().as_str() {
+                    "x" => 'x',
+                    "y" => 'y',
+                    "z" => 'z',
+                    _ => return Err(ApiError::invalid("axes must be x, y or z")),
+                };
+                if !a.contains(&c) {
+                    a.push(c);
+                }
+            }
+            h.call(|reply| Cmd::Control { control: Control::SetWorkOrigin(a), reply }).await?
         }
         b @ (PrinterActionBody::Release | PrinterActionBody::Claim) => {
             let release = matches!(b, PrinterActionBody::Release);
@@ -745,6 +787,66 @@ fn validate_requirements(st: &AppState, printer_id: &str, req: &Requirements) ->
     })
 }
 
+/// CNC upload checks beyond the X/Y size: the safety rules found by the analysis, the cut depth against the stock
+/// and the configured limit, and the Z travel. Errors are 422.
+fn check_cnc(
+    a: &gcode::Analysis,
+    req: &Requirements,
+    info: Option<&crate::model::CncInfo>,
+    pcfg: &crate::config::PrinterConfig,
+) -> R<()> {
+    let mismatch = |d: String| ApiError::new(422, "requirements_mismatch", d);
+    if req.bit.is_none() {
+        return Err(ApiError::invalid("CNC jobs need requirements.bit {type, diameter_mm}"));
+    }
+    if let Some(s) = &req.sequence
+        && (s.count == 0 || s.index >= s.count || s.group.trim().is_empty())
+    {
+        return Err(ApiError::invalid("requirements.sequence needs a group and 0 <= index < count"));
+    }
+    if let Some(i) = &a.cnc_issue {
+        return Err(mismatch(i.clone()));
+    }
+    if a.spindle_commands == 0 {
+        return Err(mismatch("the G-code never starts the spindle (M3 P<percent>)".into()));
+    }
+    let Some((lo, hi)) = a.z_range else {
+        return Err(mismatch("the G-code has no Z moves".into()));
+    };
+    let tol = pcfg.bounds_tolerance_mm;
+    if let Some(st) = info.and_then(|c| c.stock_mm)
+        && lo < -st.z - tol
+    {
+        return Err(ApiError::new(
+            422,
+            "out_of_bounds",
+            format!("the deepest cut is Z{lo:.2}, below the stock (metadata.cnc.stock_mm.z = {})", st.z),
+        ));
+    }
+    let tc = pcfg.cnc.as_ref();
+    if let Some(max) = tc.and_then(|t| t.max_depth_mm)
+        && lo < -max - tol
+    {
+        return Err(ApiError::new(
+            422,
+            "out_of_bounds",
+            format!("the deepest cut is Z{lo:.2}, deeper than this printer allows ({max} mm)"),
+        ));
+    }
+    if hi - lo > pcfg.build_volume.z + tol {
+        return Err(ApiError::new(
+            422,
+            "out_of_bounds",
+            format!(
+                "the job spans {:.1} mm of Z, more than the machine's travel ({:.0} mm)",
+                hi - lo,
+                pcfg.build_volume.z
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// 409 unless a job with these requirements could start immediately (used with require_ready).
 fn check_ready_now(st: &AppState, printer_id: &str, req: &Requirements, exclude: Option<&str>) -> R<()> {
     let g = gate(st, printer_id)?;
@@ -753,6 +855,10 @@ fn check_ready_now(st: &AppState, printer_id: &str, req: &Requirements, exclude:
         return Err(ApiError::blocked(b));
     }
     let pending = st.core.db.pending_jobs(printer_id)?;
+    let last = st.core.db.last_ended_job(printer_id)?;
+    if let Some(b) = queue::sequence_block(req, queue::open_sequence(last.as_ref(), &pending).as_ref()) {
+        return Err(ApiError::blocked(b));
+    }
     if pending.iter().any(|j| {
         Some(j.id.as_str()) != exclude
             && j.state == JobState::Queued
@@ -916,6 +1022,9 @@ async fn submit_job(State(st): State<AppState>, p: Principal, headers: HeaderMap
         if let Some(e) = a.work_area_error(area.x, area.y, pcfg.bounds_tolerance_mm) {
             return Err(ApiError::new(422, "out_of_bounds", e));
         }
+        if req.tool == Tool::Cnc {
+            check_cnc(&a, &req, sub.metadata.cnc.as_ref(), pcfg)?;
+        }
     }
     if sub.require_ready {
         check_ready_now(&st, &sub.printer, &req, None)?;
@@ -947,6 +1056,10 @@ async fn submit_job(State(st): State<AppState>, p: Principal, headers: HeaderMap
     // What uckprint measured, not what the client claims.
     metadata.work_bounds_mm = a.metadata.work_bounds_mm;
     metadata.timelapse_frames = a.metadata.timelapse_frames;
+    metadata.work_bounds_z_mm = (req.tool == Tool::Cnc)
+        .then_some(a.z_range)
+        .flatten()
+        .map(|(lo, hi)| [(lo * 1000.0).round() / 1000.0, (hi * 1000.0).round() / 1000.0]);
     let new = NewJob {
         id: id.clone(),
         printer: sub.printer.clone(),

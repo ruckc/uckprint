@@ -97,7 +97,8 @@ impl Core {
         let paused = self.db.queue_paused(printer).ok()?;
         let readiness = self.db.readiness(printer).ok()?;
         let pending = self.db.pending_jobs(printer).ok()?;
-        let i = crate::queue::next_startable(&pending, gate(paused), &readiness)?;
+        let last = self.db.last_ended_job(printer).ok()?;
+        let i = crate::queue::next_startable(&pending, gate(paused), &readiness, last.as_ref())?;
         let job = pending.into_iter().nth(i)?;
         match self.transition(&job.id, Some(&[JobState::Queued]), JobState::Starting, Some("uckprint"), None) {
             Ok(true) => {}

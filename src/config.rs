@@ -150,6 +150,23 @@ pub struct ToolConfig {
     /// Sent after `M5` when a job is cancelled.
     #[serde(default)]
     pub cancel_gcode: Vec<String>,
+    /// CNC: deepest cut allowed below the work origin (Z0), mm. Default: no limit beyond `stock_mm.z`.
+    #[serde(default)]
+    pub max_depth_mm: Option<f64>,
+    /// CNC: dwell after restoring the spindle on resume, before plunging back to the cut (the module has no speed
+    /// feedback over serial).
+    #[serde(default = "default_spinup_ms")]
+    pub spinup_ms: u64,
+    /// CNC: feed for the move back down to the paused Z on resume, mm/min.
+    #[serde(default = "default_plunge_feed")]
+    pub plunge_feed_mm_min: f64,
+}
+
+fn default_spinup_ms() -> u64 {
+    4000
+}
+fn default_plunge_feed() -> f64 {
+    150.0
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

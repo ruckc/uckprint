@@ -105,6 +105,8 @@ pub enum Control {
         g: f64,
         b: f64,
     },
+    /// CNC: make the current position the work origin on these axes (`G92`).
+    SetWorkOrigin(Vec<char>),
 }
 
 impl Control {
@@ -145,6 +147,10 @@ impl Control {
             Control::Light { r, g, b } => {
                 let c = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round();
                 vec![format!("M150 R{} U{} B{}", c(*r), c(*g), c(*b))]
+            }
+            Control::SetWorkOrigin(axes) => {
+                let a: String = axes.iter().map(|a| format!(" {}0", a.to_ascii_uppercase())).collect();
+                vec![format!("G92{a}")]
             }
         }
     }
@@ -257,6 +263,10 @@ struct Running {
     tool: Tool,
     /// Last `M3`/`M4` sent (repeated on resume); None after `M5`.
     spindle: Option<String>,
+    /// CNC: where the job's own G-code has put the tool.
+    motion: crate::cnc::Motion,
+    /// CNC: the job's highest Z (`metadata.work_bounds_z_mm`), where pause and cancel lift to.
+    clearance_z: Option<f64>,
 }
 
 impl Running {
@@ -551,6 +561,10 @@ impl Actor {
                     let _ = self.core.db.set_progress(&id, &j.progress());
                     self.live.progress = Some(j.progress());
                     if j.tool.uses_spindle() {
+                        if j.tool == Tool::Cnc {
+                            // Out of the cut while the bit still spins, then stop it.
+                            c.prio.extend(crate::cnc::lift(&j.motion, j.clearance_z));
+                        }
                         c.prio.push_back("M5".into());
                         c.prio.extend(self.cfg.tool(j.tool).map(|t| t.pause_gcode.clone()).unwrap_or_default());
                         if self.cfg.detect_toolhead {
@@ -565,7 +579,7 @@ impl Actor {
                 }
                 RunPhase::Cancelling => {
                     if j.tool.uses_spindle() {
-                        c.prio.push_back("M5".into());
+                        // end_job puts M5 (after the CNC lift) ahead of this.
                         c.prio.extend(self.cfg.tool(j.tool).map(|t| t.cancel_gcode.clone()).unwrap_or_default());
                     } else {
                         c.prio.extend(self.cfg.cancel_gcode.iter().cloned());
@@ -596,6 +610,7 @@ impl Actor {
                                         "M5" => j.spindle = None,
                                         _ => {}
                                     }
+                                    j.motion.update(&cmd);
                                     return self.write_numbered(&cmd, Kind::Job).await;
                                 }
                             }
@@ -927,6 +942,8 @@ impl Actor {
             cancel: None,
             tool: job.requirements.tool,
             spindle: None,
+            motion: crate::cnc::Motion::default(),
+            clearance_z: job.metadata.work_bounds_z_mm.map(|b| b[1]),
         });
     }
 
@@ -935,8 +952,13 @@ impl Actor {
         if j.tool.uses_spindle()
             && let Some(c) = self.conn.as_mut()
         {
-            // Whatever the outcome, the laser/spindle goes off first.
+            // Whatever the outcome, the laser/spindle goes off first; a CNC bit is lifted out of the work before that.
             c.prio.push_front("M5".into());
+            if j.tool == Tool::Cnc {
+                for l in crate::cnc::lift(&j.motion, j.clearance_z).into_iter().rev() {
+                    c.prio.push_front(l);
+                }
+            }
             if self.cfg.detect_toolhead {
                 c.prio.push_back("M1006".into());
             }
@@ -976,7 +998,12 @@ impl Actor {
                     j.paused_total += p.elapsed();
                 }
                 if let Some(c) = self.conn.as_mut() {
-                    if j.tool.uses_spindle() {
+                    if j.tool == Tool::Cnc {
+                        let t = self.cfg.tool(Tool::Cnc).cloned().unwrap_or_default();
+                        let s = j.spindle.as_deref();
+                        let g = crate::cnc::resume(&j.motion, s, &t.resume_gcode, t.spinup_ms, t.plunge_feed_mm_min);
+                        c.prio.extend(g);
+                    } else if j.tool.uses_spindle() {
                         c.prio.extend(self.cfg.tool(j.tool).map(|t| t.resume_gcode.clone()).unwrap_or_default());
                         // The pause switched the laser/spindle off; restore the output the job last set.
                         c.prio.extend(j.spindle.clone());
@@ -1131,6 +1158,8 @@ mod control_tests {
         assert_eq!(Control::Light { r: 1.0, g: 0.5, b: 0.0 }.gcode(), ["M150 R255 U128 B0"]);
         assert!(Control::Light { r: 0.0, g: 0.0, b: 0.0 }.allowed_while_printing());
         assert_eq!(Control::Home(vec!['x', 'y']).gcode(), ["G28 X Y"]);
+        assert_eq!(Control::SetWorkOrigin(vec!['z']).gcode(), ["G92 Z0"]);
+        assert!(!Control::SetWorkOrigin(vec!['z']).allowed_while_printing());
         assert!(Control::Fan(0.3).allowed_while_printing());
         assert!(!mv.allowed_while_printing());
         assert!(!Control::Extrude { length: 1.0, speed: 5.0 }.allowed_while_printing());

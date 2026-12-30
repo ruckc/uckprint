@@ -71,6 +71,16 @@ sim_enclosure = "open"
 laser = {}
 
 [[printers]]
+id = "smc"
+name = "Sim Snapmaker with the CNC module"
+port = "sim"
+build_volume = { x = 320, y = 350, z = 325 }
+detect_toolhead = true
+sim_toolhead = "CNC"
+sim_line_delay_ms = 5
+cnc = { work_area = { x = 300, y = 300 }, spinup_ms = 50, max_depth_mm = 20 }
+
+[[printers]]
 id = "k5"
 name = "Sim Ender 5 on Klipper"
 driver = "klipper"
@@ -988,4 +998,164 @@ async fn case_light() {
     assert_eq!(st, 422, "{e}");
     assert_eq!(e["code"], "unsupported_command");
     assert!(s.get("/printers/ender5").await["light"].is_null());
+}
+
+/// terrainprint-style CNC G-code: lift first, spindle on with P and a dwell, then `passes` cuts at `depth`.
+fn cnc_gcode(passes: usize, depth: f64) -> String {
+    let mut g = String::from(";tool: cnc\nG21\nG90\nM5\nG0 Z5\nG0 X0 Y0\nM3 P80\nG4 S3\n");
+    for i in 0..passes {
+        let y = (i % 50) as f64;
+        g += &format!("G0 X0 Y{y}\nG1 Z{depth} F200\nG1 X40 F800\nG0 Z5\n");
+    }
+    g += "M5\nG0 Z5\n";
+    g
+}
+
+impl Server {
+    /// Send M1006 to the CNC sim and return its `sim cnc ...` status line.
+    async fn sim_cnc(&self, printer: &str) -> String {
+        let r = self.c().get(self.url("/events?types=printer.console")).bearer_auth(&self.admin).send().await.unwrap();
+        let mut ev = r.bytes_stream();
+        let (st, e) = self
+            .send(
+                reqwest::Method::POST,
+                &format!("/printers/{printer}/gcode"),
+                json!({"lines": ["M1006"], "while_printing": true}),
+            )
+            .await;
+        assert_eq!(st, 202, "{e}");
+        let mut text = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(i) = text.find("sim cnc ")
+                && let Some(end) = text[i..].find('"')
+            {
+                return text[i..i + end].trim_end_matches("\\n").to_string();
+            }
+            let chunk = tokio::time::timeout_at(deadline, ev.next()).await.expect("console events").unwrap().unwrap();
+            text += &String::from_utf8_lossy(&chunk);
+        }
+    }
+    async fn cnc_ready(&self, printer: &str, bit: Value) -> (StatusCode, Value) {
+        self.send(
+            reqwest::Method::PUT,
+            &format!("/printers/{printer}/readiness"),
+            json!({"state": "ready", "tool": "cnc", "bit": bit}),
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn cnc_jobs() {
+    let s = server().await;
+    s.wait_connected("smc").await;
+    s.toolhead("smc", |t| t["tool"] == "cnc").await;
+    let flat = json!({"type": "flat", "diameter_mm": 3.175, "flutes": 2});
+    let ball = json!({"type": "ball", "diameter_mm": 1.0});
+    let cnc = |bit: &Value, seq: Value, hold: bool| {
+        json!({"printer": "smc", "hold": hold,
+               "requirements": {"tool": "cnc", "bit": bit, "sequence": seq},
+               "metadata": {"cnc": {"stock_mm": {"x": 100, "y": 100, "z": 10}, "origin": "stock-top-front-left",
+                                    "material": "pine", "spindle_rpm": 12000}}})
+    };
+
+    // readiness for CNC needs the bit
+    let (st, _) =
+        s.send(reqwest::Method::PUT, "/printers/smc/readiness", json!({"state": "ready", "tool": "cnc"})).await;
+    assert_eq!(st, 422);
+
+    // upload checks
+    let good = cnc_gcode(3, -1.0);
+    let bad = [
+        (good.replace("G0 X0 Y0\nM3", "G28\nG0 X0 Y0\nM3"), "G28"),
+        (good.replace("M3 P80", "M3 S12000"), "M3 P"),
+        (good.replace("G4 S3\n", ""), "G4"),
+        (good.replace("G0 Z5\nG0 X0 Y0\nM3", "G0 X10 Y10\nG0 Z5\nM3"), "safe Z"),
+        (good.replacen("M3 P80\nG4 S3\n", "", 1).replacen("G1 X40", "M3 P80\nG4 S3\nG1 X40", 1), "spindle off"),
+    ];
+    for (g, why) in bad {
+        let (st, e) = s.submit(cnc(&flat, Value::Null, true), g, None).await;
+        assert_eq!(
+            (st, e["code"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("requirements_mismatch")),
+            "{why}: {e}"
+        );
+        assert!(e["detail"].as_str().unwrap().contains(why), "{why}: {e}");
+    }
+    let (st, e) = s.submit(cnc(&flat, Value::Null, true), cnc_gcode(3, -12.0), None).await;
+    assert_eq!((st, e["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_bounds")), "{e}");
+    let mut nobit = cnc(&flat, Value::Null, true);
+    nobit["requirements"].as_object_mut().unwrap().remove("bit");
+    let (st, _) = s.submit(nobit, good.clone(), None).await;
+    assert_eq!(st, 422);
+
+    // a two-part job: part 2 (submitted first) waits for part 1; an unrelated job waits for the whole sequence
+    let seq = |i: u32, label: &str| json!({"group": "relief-1", "index": i, "count": 2, "label": label});
+    let (st, p2) = s.submit(cnc(&ball, seq(1, "finishing"), true), cnc_gcode(150, -0.5), None).await;
+    assert_eq!(st, 201, "{p2}");
+    let (st, p1) = s.submit(cnc(&flat, seq(0, "roughing"), true), cnc_gcode(150, -1.0), None).await;
+    assert_eq!(st, 201, "{p1}");
+    assert_eq!(p1["metadata"]["work_bounds_z_mm"], json!([-1.0, 5.0]));
+    assert_eq!(p1["metadata"]["cnc"]["material"], "pine");
+    assert_eq!(p1["requirements"]["sequence"]["label"], "roughing");
+    let (st, other) = s.submit(cnc(&flat, Value::Null, true), cnc_gcode(5, -1.0), None).await;
+    assert_eq!(st, 201, "{other}");
+    let (p1, p2, other) = (
+        p1["id"].as_str().unwrap().to_string(),
+        p2["id"].as_str().unwrap().to_string(),
+        other["id"].as_str().unwrap().to_string(),
+    );
+    let (st, _) = s.cnc_ready("smc", flat.clone()).await;
+    assert_eq!(st, 200);
+    assert_eq!(s.send(reqwest::Method::PATCH, &format!("/jobs/{p2}"), json!({"hold": false})).await.0, 200);
+    assert_eq!(s.get(&format!("/jobs/{p2}")).await["blocked_reason"], "sequence_order");
+
+    // part 1 runs; pausing lifts the bit to the clearance height before the spindle stops, resume plunges back
+    // only after the spindle restarts and dwells (the sim counts any unsafe moment)
+    assert_eq!(s.send(reqwest::Method::PATCH, &format!("/jobs/{p1}"), json!({"hold": false})).await.0, 200);
+    s.wait_job(&p1, "printing").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (st, _) = s.send(reqwest::Method::POST, &format!("/jobs/{p1}/actions"), json!({"action": "pause"})).await;
+    assert_eq!(st, 202);
+    s.wait_job(&p1, "paused").await;
+    assert_eq!(s.sim_cnc("smc").await, "sim cnc spindle=off z=5.000 unsafe=0");
+    // no jogging or homing while a CNC job is paused
+    let (st, _) = s.send(reqwest::Method::POST, "/printers/smc/actions", json!({"action": "home"})).await;
+    assert_eq!(st, 409);
+    let (st, _) = s.send(reqwest::Method::POST, &format!("/jobs/{p1}/actions"), json!({"action": "resume"})).await;
+    assert_eq!(st, 202);
+    s.wait_job(&p1, "completed").await;
+    assert!(s.sim_cnc("smc").await.ends_with("unsafe=0"));
+
+    // between the parts: only part 2 may run, and only with the bit it was made for. The flat bit would suit the
+    // other job, but the sequence holds the printer.
+    let (st, _) = s.cnc_ready("smc", flat.clone()).await;
+    assert_eq!(st, 200);
+    assert_eq!(s.send(reqwest::Method::PATCH, &format!("/jobs/{other}"), json!({"hold": false})).await.0, 200);
+    assert_eq!(s.get(&format!("/jobs/{other}")).await["blocked_reason"], "sequence_in_progress");
+    assert_eq!(s.get(&format!("/jobs/{p2}")).await["blocked_reason"], "tool_mismatch");
+    // after the bit change the person touches off the new bit and re-zeroes Z
+    let (st, e) = s
+        .send(reqwest::Method::POST, "/printers/smc/actions", json!({"action": "set_work_origin", "axes": ["z"]}))
+        .await;
+    assert_eq!(st, 202, "{e}");
+    let (st, _) = s
+        .send(reqwest::Method::POST, "/printers/sm/actions", json!({"action": "set_work_origin", "axes": ["z"]}))
+        .await;
+    assert_eq!(st, 422, "no cnc section on sm");
+    let (st, _) = s.cnc_ready("smc", ball.clone()).await;
+    assert_eq!(st, 200);
+    s.wait_job(&p2, "printing").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // cancelling lifts before the spindle stops too
+    let (st, _) = s.send(reqwest::Method::POST, &format!("/jobs/{p2}/actions"), json!({"action": "cancel"})).await;
+    assert_eq!(st, 202);
+    s.wait_job(&p2, "cancelled").await;
+    assert_eq!(s.sim_cnc("smc").await, "sim cnc spindle=off z=5.000 unsafe=0");
+
+    // the sequence is over: the other job may run once readiness is confirmed
+    let (st, _) = s.cnc_ready("smc", flat.clone()).await;
+    assert_eq!(st, 200);
+    s.wait_job(&other, "completed").await;
 }

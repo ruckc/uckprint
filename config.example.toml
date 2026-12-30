@@ -34,6 +34,13 @@ enclosure = false
 [printers.laser]
 pause_gcode = []
 cancel_gcode = []
+# Accept CNC jobs (see docs/api.md "CNC"). Pause and cancel lift the bit to the job's clearance height before M5;
+# resume restarts the spindle, waits spinup_ms, then plunges back at plunge_feed_mm_min.
+#[printers.cnc]
+#work_area = { x = 320, y = 350 }
+#max_depth_mm = 20
+#spinup_ms = 4000
+#plunge_feed_mm_min = 150
 
 [[cameras]]
 id = "ender5-cam"

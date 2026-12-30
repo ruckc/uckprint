@@ -629,6 +629,9 @@ components:
           description: Declared mounted tool; null means fdm
         filament: {type: [string, "null"], description: "Filament id, uckslice vocabulary: pla, petg, abs, asa"}
         nozzle: {type: [string, "null"], examples: ["0.4"]}
+        bit:
+          oneOf: [{$ref: "#/components/schemas/Bit"}, {type: "null"}]
+          description: CNC only. The declared cutter
         reason: {type: [string, "null"], examples: ["job j_01JF... completed"]}
         confirmed_by: {type: [string, "null"]}
         confirmed_at: {type: [string, "null"], format: date-time}
@@ -643,6 +646,9 @@ components:
           $ref: "#/components/schemas/Tool"
         filament: {type: string, description: "Required when tool is fdm (the default)"}
         nozzle: {type: string, description: "Required when tool is fdm (the default)"}
+        bit:
+          $ref: "#/components/schemas/Bit"
+          description: Required when tool is cnc. The cutter now mounted
         reason: {type: string}
 
     Printer:
@@ -704,9 +710,11 @@ components:
     BlockedReason:
       type: [string, "null"]
       enum: [null, printer_busy, needs_reset, filament_mismatch, nozzle_mismatch, tool_mismatch, door_open,
-             printer_offline, queue_paused, held, waiting_turn]
+             printer_offline, queue_paused, held, waiting_turn, sequence_order, sequence_in_progress]
       description: |
-        tool_mismatch: the job's tool (or laser_w) differs from the declared or detected toolhead.
+        tool_mismatch: the job's tool (or laser_w, or CNC bit) differs from the declared or detected toolhead.
+        sequence_order: a multi-file part whose previous part was not the last job to complete on the printer.
+        sequence_in_progress: another multi-file job is part-way through on the printer.
         door_open: a laser/CNC job while the enclosure door is open.
 
     Tool:
@@ -739,8 +747,48 @@ components:
           type: number
           examples: [1.6, 10]
           description: Laser only. Module power the G-code was made for; must match the detected toolhead.
+        bit:
+          $ref: "#/components/schemas/Bit"
+          description: Required for cnc. Must match the bit declared in readiness
+        sequence:
+          $ref: "#/components/schemas/Sequence"
         bed_temp_c: {type: number}
         nozzle_temp_c: {type: number}
+
+    Bit:
+      type: object
+      required: [type, diameter_mm]
+      properties:
+        type: {type: string, examples: [flat, ball, v], description: Compared case-insensitively}
+        diameter_mm: {type: number, examples: [3.175]}
+        flutes: {type: integer}
+        angle_deg: {type: number, description: V bits}
+
+    Sequence:
+      type: object
+      required: [group, index, count]
+      description: |
+        One file of a multi-file job (e.g. roughing, then finishing after a bit change). Parts run in index order
+        on one printer with no other job in between.
+      properties:
+        group: {type: string, description: Shared by all parts}
+        index: {type: integer, minimum: 0}
+        count: {type: integer, minimum: 1}
+        label: {type: string, examples: [roughing]}
+
+    CncInfo:
+      type: object
+      additionalProperties: true
+      description: Kept as sent, extra keys included
+      properties:
+        spindle_rpm: {type: number}
+        stock_mm:
+          type: object
+          required: [x, y, z]
+          properties: {x: {type: number}, y: {type: number}, z: {type: number}}
+          description: z also limits the cut depth
+        origin: {type: string, examples: [stock-top-front-left, stock-top-center]}
+        material: {type: string}
 
     JobSubmit:
       type: object
@@ -790,6 +838,15 @@ components:
           description: |
             Laser/CNC: [x_min, y_min, x_max, y_max] of moves made while the output is on, as measured by uckprint,
             in the job's own coordinates (relative to the work origin set on the machine).
+        work_bounds_z_mm:
+          type: array
+          items: {type: number}
+          minItems: 2
+          maxItems: 2
+          description: |
+            CNC: [deepest Z, highest Z] over all moves, measured by uckprint (Z0 = the work origin, the stock top).
+            The highest Z is the clearance height that pause and cancel lift to.
+        cnc: {$ref: "#/components/schemas/CncInfo"}
         timelapse_frames:
           type: integer
           description: |
@@ -910,6 +967,15 @@ components:
             on: {type: boolean}
             brightness: {type: number, minimum: 0, maximum: 1, default: 1}
             color: {type: string, pattern: "^#[0-9a-fA-F]{6}$", default: "#ffffff"}
+        - type: object
+          required: [action]
+          description: |
+            CNC printers: make the current head position the work origin (G92) on the given axes, default all three.
+            After a bit change use ["z"] with the new bit touched off on the stock top. Refused while a job runs;
+            422 unsupported_command without a cnc config section.
+          properties:
+            action: {const: set_work_origin}
+            axes: {type: array, items: {type: string, enum: [x, y, z]}}
         - type: object
           required: [action]
           properties: {action: {const: emergency_stop}}

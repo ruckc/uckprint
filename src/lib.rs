@@ -1,6 +1,7 @@
 //! uckprint: printer host (OctoPrint replacement) with a job queue and API for uckslice.
 pub mod api;
 pub mod camera;
+pub mod cnc;
 pub mod config;
 pub mod core;
 pub mod db;
