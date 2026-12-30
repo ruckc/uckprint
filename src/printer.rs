@@ -1125,7 +1125,7 @@ impl Actor {
 /// Remaining seconds from the fraction done, time spent printing and the slicer estimate: the estimate early on,
 /// the observed rate later.
 pub fn remaining_estimate(p: f64, elapsed: u64, estimate: Option<u64>) -> Option<u64> {
-    let observed = (p > 0.02).then(|| elapsed as f64 * (1.0 - p) / p);
+    let observed = (p > 0.02).then_some(elapsed as f64 * (1.0 - p) / p);
     let est = estimate.map(|e| e as f64 * (1.0 - p));
     let remaining = match (est, observed) {
         (Some(e), Some(o)) => Some(e * (1.0 - p) + o * p),
