@@ -4,7 +4,7 @@ uckprint replaces the `ender5` and `a350` OctoPrint containers in the Pi's compo
 rprox serves it at `/print`; uckslice (enzarb, `slice.ruck.io`) reaches it at `http://192.168.23.78/print/api/v1`
 through the one egress hole it already has (TCP 80 to the Pi).
 
-Deployed 2026-12-22 (image 55b20a3, both printers released to OctoPrint); 0.2.0 with the Ender 5 on Klipper since 2026-12-26; 0.4.0 (controls, timelapse) since 2026-12-27; 0.6.0 (CNC on the A350, `[printers.cnc]` added) since 2026-12-30. Backup of the previous compose file:
+Deployed 2026-12-22 (image 55b20a3, both printers released to OctoPrint); 0.2.0 with the Ender 5 on Klipper since 2026-12-26; 0.4.0 (controls, timelapse) since 2026-12-27; 0.6.0 (CNC on the A350, `[printers.cnc]` added) and then 0.7.0 (filament swaps; FILAMENT_SWAP/M600 macros added to the Ender 5 printer.cfg) on 2026-12-30. Backup of the previous compose file:
 `~/compose.yaml.bak-pre-uckprint-2026-12-22`. The switch script is installed as `~/printer-switch.sh`.
 
 ## Image
@@ -22,8 +22,8 @@ Add to `/home/ruckc/compose.yaml` (profile `uckprint`):
 ```yaml
 services:
   uckprint:
-    # 0.6.0 (93a2f93); pin by digest
-    image: ghcr.io/ruckc/uckprint@sha256:d5b6c06a4d47064056ca384fb48376821c48508027f8003bb3deebbe38883c04
+    # 0.7.0 (8f4fd63); pin by digest
+    image: ghcr.io/ruckc/uckprint@sha256:411b087c74900f1e31880be4949ad7cb9df35e5c520027f561fc37797dab114b
     container_name: uckprint
     restart: unless-stopped
     profiles: [uckprint]
